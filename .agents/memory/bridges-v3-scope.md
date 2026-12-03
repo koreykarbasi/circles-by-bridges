@@ -19,4 +19,10 @@ A Bridges admin needs mobile-friendly web access to review promising compatible 
 
 **Why:** The user asked for human-confirmed venue operations and a deliberately simple initial product.
 
-**How to apply:** Keep venue confirmation as the publication gate. Do not assume pilot city, age eligibility, pricing, or complex old-BRD features have been approved.
+**How to apply:** Keep venue confirmation as the publication gate. Do not assume pricing or complex old-BRD features have been approved.
+
+The pilot city is Toronto. Eligibility is all adults aged 18+, with age-matched groups and no upper age limit.
+
+**Why:** The user selected Toronto and “All adults, age-matched groups” when asked to confirm the pilot scope.
+
+**How to apply:** This overrides the old BRD's 20–40 age restriction. Do not treat a proposed group age-span setting as an upper limit on who can join the service.

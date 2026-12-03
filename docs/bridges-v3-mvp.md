@@ -21,12 +21,15 @@ This is a proposed implementation plan, not authorization to build, migrate, sen
 - Any eventual shared-backend rollout must preserve old request/response contracts and use additive schema changes; existing user records must not suddenly require public-profile fields.
 - Provide an off switch for new offers without deleting existing RSVPs or hiding essential event/cancellation information.
 
-## Draft pilot assumptions — owner confirmation needed
+## Confirmed pilot scope
+
+- Launch in **Toronto**, using a small, admin-managed list of regions.
+- Open to **all adults aged 18+**, with age-matched groups. There is no upper age limit; the old BRD's 20–40 restriction does not apply.
+
+## Remaining draft pilot assumptions
 
 These are recommendations, not settled requirements:
 
-- Start in **Toronto**, using a small, admin-managed list of regions.
-- Start with **ages 20–40**, as in the old BRD. Confirm whether this should instead be open to all adults with age-compatible groups.
 - Offer three manageable activities: **coffee, dinner, and board games**.
 - Target six attendees; allow five to eight. Initially propose groups within a ten-year age span, adjustable by the admin's matching configuration.
 - No platform ticket charge for the pilot. Clearly disclose expected venue spend, what is included, and that users pay their own food/activity costs.
@@ -126,7 +129,7 @@ No production schema changes are part of this planning request.
 
 ## Delivery sequence
 
-1. Confirm pilot assumptions and write down the permissions, privacy boundaries, and event/offer states.
+1. Retain the confirmed Toronto, all-adults-18+ scope; confirm remaining pilot assumptions and write down the permissions, privacy boundaries, and event/offer states.
 2. Establish isolated test services, V3 feature controls, additive data storage, and member/admin permissions.
 3. Add member opt-in, short profile, and ranked preferences while preserving private Hangouts.
 4. Add deterministic proposal matching and the responsive admin venue-confirmation workflow.
