@@ -1,6 +1,7 @@
 import express from "express";
 import type { Request, Response, NextFunction } from "express";
 import { registerRoutes } from "./routes";
+import { registerSandboxProxy } from "./public-hangouts/sandbox-proxy";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -428,6 +429,7 @@ async function ensureEmptyLastContactPromptDueAtColumn() {
 
 (async () => {
   setupCors(app);
+  registerSandboxProxy(app);
   setupBodyParsing(app);
   enforceJsonContentType(app);
   setupRequestLogging(app);

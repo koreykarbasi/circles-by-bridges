@@ -15,6 +15,10 @@ import { getViewedTimestamps, hasUnreadVotes, countNewVoters } from "@/lib/hango
 import { useAuth } from "@/lib/auth-context";
 import { useSequentialHints, HINT_TEXT } from "@/lib/hints-store";
 import { HintTooltip } from "@/components/HintTooltip";
+import PublicHangoutsPanel from "@/components/public-hangouts/PublicHangoutsPanel";
+import { v3Request } from "@/lib/public-hangouts-api";
+
+type PublicStatus = { enabled: boolean; sandbox: boolean; isAdmin: boolean };
 
 function HangoutCard({ plan, viewedAt }: { plan: HangoutPlan; viewedAt: string | undefined }) {
   const Colors = useThemeColors();
@@ -94,6 +98,14 @@ export default function HangoutsScreen() {
   const { user } = useAuth();
   const webTopInset = Platform.OS === "web" ? 67 : 0;
   const [viewedMap, setViewedMap] = useState<Record<string, string>>({});
+  const [hangoutMode, setHangoutMode] = useState<"private" | "public">("private");
+  const { data: publicStatus } = useQuery<PublicStatus>({
+    queryKey: ["public-hangouts", "status", user?.id],
+    queryFn: () => v3Request<PublicStatus>("GET", "/status"),
+    retry: false,
+    staleTime: 60_000,
+  });
+  const showingPublic = !!publicStatus?.enabled && hangoutMode === "public";
 
   const { data: hangouts, isLoading } = useQuery<HangoutPlan[]>({
     queryKey: ["/api/hangouts"],
@@ -113,17 +125,29 @@ export default function HangoutsScreen() {
     <View style={styles.screen}>
       <View style={[styles.headerBar, { paddingTop: insets.top + 8 + webTopInset }]}>
         <Text style={styles.headerTitle}>Hangouts</Text>
-        <Pressable
+        {publicStatus?.enabled && (
+          <View style={styles.modeSwitch} accessibilityRole="tablist" accessibilityLabel="Hangouts type">
+            <Pressable accessibilityRole="tab" accessibilityState={{ selected: hangoutMode === "private" }} onPress={() => setHangoutMode("private")} style={[styles.modeOption, hangoutMode === "private" && styles.modeSelected]}>
+              <Text style={[styles.modeText, hangoutMode === "private" && styles.modeTextSelected]}>Private</Text>
+            </Pressable>
+            <Pressable accessibilityRole="tab" accessibilityState={{ selected: hangoutMode === "public" }} onPress={() => setHangoutMode("public")} style={[styles.modeOption, hangoutMode === "public" && styles.modeSelected]}>
+              <Text style={[styles.modeText, hangoutMode === "public" && styles.modeTextSelected]}>Public</Text>
+            </Pressable>
+          </View>
+        )}
+        {!showingPublic && <Pressable
           onPress={() => {
             Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
             router.push("/create-hangout");
           }}
         >
           <Ionicons name="add-circle-outline" size={26} color={Colors.primary} />
-        </Pressable>
+        </Pressable>}
       </View>
 
-      <ScrollView
+      {showingPublic ? (
+        <PublicHangoutsPanel colors={Colors} />
+      ) : <ScrollView
         style={styles.scrollContainer}
         contentContainerStyle={[styles.scrollContent, { paddingBottom: 40 + (Platform.OS === "web" ? 34 : 0) }]}
         showsVerticalScrollIndicator={false}
@@ -162,14 +186,14 @@ export default function HangoutsScreen() {
             )}
           </>
         )}
-      </ScrollView>
+      </ScrollView>}
 
-      <HintTooltip
+      {!showingPublic && <HintTooltip
         visible={activeHint === "hangouts_intro"}
         text={HINT_TEXT.hangouts_intro}
         onDismiss={dismissHint}
         bottomOffset={80}
-      />
+      />}
     </View>
   );
 }
@@ -194,6 +218,23 @@ const createStyles = (Colors: ThemeColors) => StyleSheet.create({
     fontFamily: "Nunito_700Bold",
     color: Colors.text,
   },
+  modeSwitch: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: Colors.surfaceElevated,
+    borderRadius: 10,
+    padding: 3,
+    marginLeft: "auto",
+    marginRight: 12,
+  },
+  modeOption: {
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+  },
+  modeSelected: { backgroundColor: Colors.primary },
+  modeText: { fontSize: 12, fontFamily: "Nunito_700Bold", color: Colors.textSecondary },
+  modeTextSelected: { color: Colors.onPrimary },
   scrollContainer: {
     flex: 1,
   },

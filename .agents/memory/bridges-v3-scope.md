@@ -38,3 +38,9 @@ There is no Bridges booking fee for the pilot. Payment belongs to a later versio
 **Why:** The user explicitly selected a free pilot while explaining the eventual paid event flow.
 
 **How to apply:** Build free acceptance now, without a checkout or a payment-provider connection.
+
+Hearts are deferred to a later version.
+
+**Why:** The user explicitly chose “Keep hearts for later” when asked whether the first MVP should include them.
+
+**How to apply:** Do not add heart balances, penalties, or heart-loss messaging to the free MVP.

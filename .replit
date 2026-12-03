@@ -11,6 +11,10 @@ build = ["sh", "-c", "npm run expo:static:build && npm run server:build"]
 run = ["npm", "run", "server:prod"]
 
 [[ports]]
+localPort = 3001
+externalPort = 3001
+
+[[ports]]
 localPort = 5000
 externalPort = 5000
 
@@ -52,6 +56,10 @@ args = "profile-completion-test"
 [[workflows.workflow.tasks]]
 task = "workflow.run"
 args = "Production Autoscale Heartbeat"
+
+[[workflows.workflow.tasks]]
+task = "workflow.run"
+args = "Public Hangouts Sandbox"
 
 [[workflows.workflow]]
 name = "Start App"
@@ -110,6 +118,18 @@ outputType = "console"
 [[workflows.workflow.tasks]]
 task = "shell.exec"
 args = "bash scripts/production-autoscale-heartbeat.sh"
+
+[[workflows.workflow]]
+name = "Public Hangouts Sandbox"
+author = "agent"
+
+[[workflows.workflow.tasks]]
+task = "shell.exec"
+args = "bash scripts/start-v3-sandbox.sh"
+waitForPort = 3001
+
+[workflows.workflow.metadata]
+outputType = "console"
 
 [postMerge]
 path = "scripts/post-merge.sh"

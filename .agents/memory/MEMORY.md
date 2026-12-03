@@ -22,3 +22,4 @@
 - [Onboarding circle scope](onboarding-circle-scope.md) — keep the original three-circle onboarding on both platforms; Acquaintances remains available elsewhere.
 - [Profile social health scope](profile-social-health-scope.md) — score only eligible Close Friends and Friends; keep the health card off Home.
 - [Bridges V3 boundary](bridges-v3-scope.md) — isolated Public Hangouts expansion; preference-based offers, admin-confirmed venues, no second event-voting round.
+- [Development proxy origins](development-proxy-origins.md) — sandbox browser origins may retain an external port that Replit removes from forwarded hosts.

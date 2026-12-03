@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import { storage } from "./storage";
 import { registerContactRefreshRoutes } from "./contact-refresh";
 import { registerReachOutReminderRoutes } from "./reach-out-reminder";
+import { registerPublicHangouts, deletePublicHangoutsAccount } from "./public-hangouts/integration";
 import bcrypt from "bcryptjs";
 import session from "express-session";
 import connectPgSimple from "connect-pg-simple";
@@ -378,6 +379,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       },
     }),
   );
+
+  registerPublicHangouts(app, async id => (await storage.getUser(id))?.email);
 
   // Common disposable/throwaway email domains
   const DISPOSABLE_DOMAINS = new Set([
@@ -789,6 +792,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.delete("/api/auth/account", requireAuth, async (req, res) => {
     try {
       const userId = req.session.userId!;
+      await deletePublicHangoutsAccount(userId);
       await storage.deleteUser(userId);
       // Session rows are already wiped inside deleteUser; destroy the in-memory session too.
       req.session.destroy(() => {

@@ -52,7 +52,7 @@ These are recommendations, not settled requirements:
 - Sports can initially sit under casual competitions or outdoor activities. An optional **Wildcard** category, if included, must be an explicit choice—not permission to override someone's unavailable categories or practical constraints.
 - Target six attendees; allow five to eight. Initially propose groups within a ten-year age span, adjustable by the admin's matching configuration.
 - No chat, public profile browsing, plus-ones, or automatic contact creation in the first version.
-- Whether the initial MVP includes the old BRD's heart system needs confirmation. Do not implement heart penalties until that decision and its rules are settled.
+- The owner confirmed that hearts are for a later version. No heart balances or penalties are part of this MVP.
 
 ## Member experience
 
@@ -98,7 +98,7 @@ On the morning of the event, send accepted members a durable, retryable email co
 
 After release, show directions and exact-time calendar addition alongside cancellation and support/report actions. Notify attendees of material changes; never silently move a confirmed event to a different venue or time. The displayed time window must be honored, and hard availability checks must cover the actual event duration.
 
-Afterward, ask whether they enjoyed the event and would attend again, with an optional comment and a separate private safety report. Admins can record verified attendance; no automatic hearts, strikes, or punishment based solely on another person's report. Hearts are a pending scope decision, not yet an approved MVP feature.
+Afterward, ask whether they enjoyed the event and would attend again, with an optional comment and a separate private safety report. Admins can record verified attendance; no automatic hearts, strikes, or punishment based solely on another person's report. Hearts are explicitly deferred.
 
 ## Matching: simple and explainable
 

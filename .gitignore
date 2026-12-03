@@ -44,3 +44,7 @@ data/prompts-cache.json
 # Playwright artifacts
 test-results/
 playwright-report/
+
+# Isolated Public Hangouts test database and generated validation output
+/.local/v3-postgres/
+/generated-artifacts/
