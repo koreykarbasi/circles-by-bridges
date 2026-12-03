@@ -34,15 +34,25 @@ This is a proposed implementation plan, not authorization to build, migrate, sen
 
 - Launch in **Toronto**, using a small, admin-managed list of regions.
 - Open to **all adults aged 18+**, with age-matched groups. There is no upper age limit; the old BRD's 20–40 restriction does not apply.
+- The pilot has **no Bridges booking fee**. Venue costs must still be clearly disclosed; payment integration remains deferred.
+- Members rank broad **activity categories**, with three illustrative examples under each, rather than ranking individual activities.
+- Offers name a **specific activity, region, date, and time-of-day window**. Accepted members receive the exact venue and start time by email on the morning of the event, in Toronto local time. The admin must still confirm those details before any offer is published.
 
 ## Remaining draft pilot assumptions
 
 These are recommendations, not settled requirements:
 
-- Offer three manageable activities: **coffee, dinner, and board games**.
+- Proposed starting category catalog (examples explain the category; they are not separate ranked choices):
+  - **Game nights:** board games, trivia, escape rooms.
+  - **Casual competitions:** bowling, mini golf, darts.
+  - **Fun outings:** dinner, comedy night, museum visit.
+  - **Skill building:** pottery, cooking class, dance class.
+  - **Outdoor activities:** park walks, hikes, casual outdoor sports.
+  - **Volunteering:** food-bank shift, park cleanup, community garden.
+- Sports can initially sit under casual competitions or outdoor activities. An optional **Wildcard** category, if included, must be an explicit choice—not permission to override someone's unavailable categories or practical constraints.
 - Target six attendees; allow five to eight. Initially propose groups within a ten-year age span, adjustable by the admin's matching configuration.
-- No platform ticket charge for the pilot. Clearly disclose expected venue spend, what is included, and that users pay their own food/activity costs.
 - No chat, public profile browsing, plus-ones, or automatic contact creation in the first version.
+- Whether the initial MVP includes the old BRD's heart system needs confirmation. Do not implement heart penalties until that decision and its rules are settled.
 
 ## Member experience
 
@@ -69,7 +79,7 @@ Admin-only information and attendee-visible information must be explicitly separ
 Use the familiar ranked-card interaction from private Hangout voting, without changing that existing flow:
 
 - Choose an eligible city; retain a ranked-city model if more cities are introduced, without matching people across cities automatically.
-- Rank acceptable regions, activities, and available day/time combinations.
+- Rank acceptable regions, activity categories, and available day/time combinations. Show three examples beneath each activity-category label.
 - Keep **unavailable / not interested** separate from **least preferred**.
 - Use city-local time and specific upcoming dates; allow users to pause or exclude dates they cannot attend.
 - Users can edit preferences at any time. Changes affect new proposals and offers, not silently change an already accepted event.
@@ -78,15 +88,17 @@ Use the familiar ranked-card interaction from private Hangout voting, without ch
 
 The Public section shows **Offers**, **Upcoming**, and **Past**.
 
-An offer contains the activity, exact date/time, confirmed venue and region, expected spend, group size/age-range summary, response deadline, and cancellation terms. Do not expose other members' private answers or contact details.
+An offer names the specific activity, event date, time-of-day window, and region, plus expected spend, group size/age-range summary, response deadline, and cancellation terms. For example: “Would you like to go bowling with a small group on [date], in the evening, in North York?” The exact venue/address and start time remain hidden until the event-morning release; enforce this on the server, not just by hiding text. Do not expose other members' private answers or contact details.
 
-Users tap **Accept** or **Decline**. Acceptance holds a seat but is clearly labelled as awaiting the minimum group until at least five have accepted. Then the event becomes confirmed for attendees. Show an honest waiting state when there is no suitable event.
+Users tap **Accept** or **Decline**; there is no payment step in the free pilot. Acceptance holds a seat but is clearly labelled as awaiting the minimum group until at least five have accepted. Then the event becomes confirmed for attendees. Show an honest waiting state when there is no suitable event. Paid confirmation can be added in a later version.
 
 ### 5. Attend and give feedback
 
-Show event details, directions, calendar addition, cancellation, and a support/report action. Notify attendees of material changes; never silently move a confirmed event to a different venue or time.
+On the morning of the event, send accepted members a durable, retryable email containing the exact venue/address and start time, and release those details in-app too. Before release, clearly say when details will arrive; do not leak them through calendars, directions links, push notifications, or member APIs.
 
-Afterward, ask whether they enjoyed the event and would attend again, with an optional comment and a separate private safety report. Admins can record verified attendance; no automatic hearts, strikes, or punishment based solely on another person's report.
+After release, show directions and exact-time calendar addition alongside cancellation and support/report actions. Notify attendees of material changes; never silently move a confirmed event to a different venue or time. The displayed time window must be honored, and hard availability checks must cover the actual event duration.
+
+Afterward, ask whether they enjoyed the event and would attend again, with an optional comment and a separate private safety report. Admins can record verified attendance; no automatic hearts, strikes, or punishment based solely on another person's report. Hearts are a pending scope decision, not yet an approved MVP feature.
 
 ## Matching: simple and explainable
 
@@ -124,7 +136,7 @@ A separate responsive web interface, protected by the existing account system pl
 - Keep a backup pool of up to twice capacity when enough compatible people exist; do not require this many people to launch.
 - Proposed default: 24 hours to answer an offer, bounded by the event's cutoff. At the go/no-go cutoff, initially 24 hours before start, require five accepted attendees or have the admin cancel and notify everyone. Stop replacement offers at cutoff.
 - Publish only when there is enough time for that response window. Any exception must be explicit and visible, not silently shorten an offer deadline.
-- Send an offer notification, confirmation/cancellation updates, and one pre-event reminder through existing supported delivery channels. Store delivery state and prevent duplicates; isolate V3 jobs from existing reminder rules.
+- Send an offer notification, confirmation/cancellation updates, and the event-morning venue/time reveal email through existing supported delivery channels. Store delivery state and prevent duplicates; isolate V3 jobs from existing reminder rules. A scheduled morning reveal must survive restarts, respect Toronto-local dates, and never go to declined/cancelled members.
 - Push is optional; offers and response state remain available in-app. Marketing consent is separate from essential event communications.
 - Persist events, offers, seats, and delivery work so restarting the backend does not forget commitments or resend everything.
 
@@ -151,6 +163,7 @@ Treat these as milestones in one coherent MVP, not unrelated changes to the curr
 
 - An existing account can continue using the current app without opting into Public Hangouts.
 - An opted-in test user can complete/edit preferences and receive only eligible, venue-confirmed offers.
+- Preferences rank categories with three examples each, while offers name actual activities. Exact venue/time details stay private until the event-morning email and in-app reveal for accepted attendees.
 - A non-admin cannot view proposal rosters, venue call notes, private feedback, or admin actions.
 - Admins can find a viable group, confirm a venue, publish, track responses, replace a decline, and cancel an underfilled event.
 - Simultaneous acceptance, retries, expiry, cancellation, and backend restarts cannot overbook, double-book, lose accepted seats, or duplicate notifications.

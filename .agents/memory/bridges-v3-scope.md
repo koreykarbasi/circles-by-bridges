@@ -26,3 +26,15 @@ The pilot city is Toronto. Eligibility is all adults aged 18+, with age-matched 
 **Why:** The user selected Toronto and “All adults, age-matched groups” when asked to confirm the pilot scope.
 
 **How to apply:** This overrides the old BRD's 20–40 age restriction. Do not treat a proposed group age-span setting as an upper limit on who can join the service.
+
+Profiles rank broad activity categories, with three examples shown under each for reference. Offers name the actual activity, region, date, and approximate time of day. Accepted members receive the exact venue and start time by email on the morning of the event.
+
+**Why:** The user clarified the category-ranking and delayed event-detail experience, replacing the draft plan's upfront exact-venue/time disclosure.
+
+**How to apply:** Keep venue confirmation as an admin prerequisite even though details are initially hidden from members. Do not expose hidden details through alternate member-facing surfaces before release.
+
+There is no Bridges booking fee for the pilot. Payment belongs to a later version; the user's description of confirming and paying does not override their explicit “No fee for now” selection.
+
+**Why:** The user explicitly selected a free pilot while explaining the eventual paid event flow.
+
+**How to apply:** Build free acceptance now, without a checkout or a payment-provider connection.
