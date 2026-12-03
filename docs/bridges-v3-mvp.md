@@ -12,14 +12,23 @@ This is a proposed implementation plan, not authorization to build, migrate, sen
 
 ## Keep the current app safe
 
-- Develop on the separate `bridges-v3` branch. Do not merge into the release branch or publish without explicit approval.
-- A branch alone does not isolate running services or databases. Before implementation testing, use an isolated test backend and database, with test accounts and notification recipients only. Never point V3 experiments or migrations at the live Supabase database.
+- Develop on `main`, as requested by the owner, after preserving the clean pre-feature code baseline. Do not publish without explicit approval.
+- The annotated Git tag **`pre-public-hangouts`** preserves the original app code before Public Hangouts implementation. The plan is documentation-only; the tag deliberately predates those planning documents.
+- Before implementation testing, use an isolated test backend and database, with test accounts and notification recipients only. Never point V3 experiments or migrations at the live Supabase database.
 - Keep V3 behind a server-controlled flag, disabled by default. Existing app versions and users who have not opted in continue to receive the existing experience.
 - Preserve private Hangouts, circles, contacts, reminders, suggestions, onboarding, authentication, Apple sign-in, bundle identifiers, and build settings.
 - Put public-hangout records and endpoints in a separate V3 area. Do not repurpose private hangout surveys or their anonymous voting links.
 - Do not use private contacts, notes, labels, or relationship history for stranger matching. Use only information intentionally supplied for Public Hangouts.
 - Any eventual shared-backend rollout must preserve old request/response contracts and use additive schema changes; existing user records must not suddenly require public-profile fields.
 - Provide an off switch for new offers without deleting existing RSVPs or hiding essential event/cancellation information.
+
+### Returning to the app without Public Hangouts
+
+- Use **`pre-public-hangouts`** as the named, local Git code restore point. Preserve this tag and do not move or delete it during later work.
+- This tag is a code checkpoint, not a manually created Replit snapshot or an external backup. Replit creates its own checkpoints automatically; the Git tag provides an exact, recognizable source baseline.
+- When the owner requests a rollback, review and restore the tagged code using a safe recovery workflow; do not run an unattended destructive reset or discard newer unrelated work.
+- Restoring code does not automatically restore the external Supabase database, cancel already sent event invitations, change published backend code, or replace an installed App Store/Play Store binary. Any eventual rollback must handle those separately with explicit approval.
+- Before any future production migration, verify an external database backup/recovery procedure. Keep new data additive and V3 delivery jobs independently stoppable so older clients remain usable without deleting current user data.
 
 ## Confirmed pilot scope
 
@@ -134,7 +143,7 @@ No production schema changes are part of this planning request.
 3. Add member opt-in, short profile, and ranked preferences while preserving private Hangouts.
 4. Add deterministic proposal matching and the responsive admin venue-confirmation workflow.
 5. Add offers, safe seat allocation, backup promotion, calendar details, and event notifications.
-6. Add minimum feedback, reporting/blocking, and admin attendance tools; verify the complete pilot journey and old-client compatibility before any release decision.
+6. Add minimum feedback, reporting/blocking, and admin attendance tools; verify the complete pilot journey, old-client compatibility, and code rollback readiness before any release decision.
 
 Treat these as milestones in one coherent MVP, not unrelated changes to the current release.
 

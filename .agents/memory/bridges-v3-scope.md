@@ -3,11 +3,11 @@ name: Bridges V3 product boundary
 description: Owner-defined scope and isolation requirements for the Public Hangouts expansion.
 ---
 
-Bridges V3 is a separately branched enhancement, not a replacement for the current released app. The user requires planning before implementation and no breakage of current versions.
+Bridges V3 is an enhancement, not a replacement for the current released app. The user now wants work on main, with a clear pre-Public Hangouts restore point, rather than requiring a separate development branch. Planning precedes implementation, and current versions must not break.
 
-**Why:** The user explicitly wants the new public-events revenue direction separated from the current functioning app.
+**Why:** The user changed the branch requirement to simplify development, while explicitly requiring an easy return to the app without Public Hangouts.
 
-**How to apply:** Keep release changes and V3 work separate. Branch isolation is insufficient for services sharing the live database; require isolated testing and preserve old-client compatibility before any eventual shared rollout.
+**How to apply:** Preserve the named pre-feature code baseline and do not treat the planning decision as permission to implement or publish. Require isolated testing and old-client compatibility; explain that restoring source code does not restore external data or installed/published apps.
 
 Users opt into Public Hangouts, add profile information, rank city/region/activity/day/time preferences, and receive offers for groups of 5–8 similarly aged, compatible strangers. There must not be a second event-voting round.
 
