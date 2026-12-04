@@ -89,6 +89,35 @@ describe("phone import field reuse", () => {
 });
 
 describe("applying an approved preview", () => {
+  test("individual refresh replaces existing details, but never clears fields absent on the phone", async () => {
+    const original = { ...person, phone: "old", email: "old@example.test", photoUri: "file://old", birthday: "01/01" };
+    const draft = { phone: original.phone, email: original.email, photoUri: original.photoUri, birthday: original.birthday };
+    const preview = previewContactRefresh(original, [device({ birthday: undefined })], draft, true);
+    expect(preview.changes).toEqual({
+      phone: "+1 (416) 555-1234", email: "alex@example.test", photoUri: "data:image/jpeg;base64,photo",
+    });
+    const save = jest.fn(async (_id, changes) => ({
+      contact: { ...original, ...changes }, appliedFields: Object.keys(changes) as any,
+    }));
+    await applyContactRefreshPreview([preview], { getContact: () => original, getDraft: () => draft, save });
+    expect(save).toHaveBeenCalledWith(original.id, preview.changes, preview.expected);
+  });
+
+  test("individual refresh protects changes made in the editor or on another device after preview", async () => {
+    const original = { ...person, phone: "old", email: "old@example.test" };
+    const draft = { phone: "old", email: "old@example.test" };
+    const preview = previewContactRefresh(original, [device()], draft, true);
+    const save = jest.fn(async (_id, changes) => ({
+      contact: { ...original, ...changes }, appliedFields: Object.keys(changes) as any,
+    }));
+    await applyContactRefreshPreview([preview], {
+      getContact: () => ({ ...original, phone: "edited elsewhere" }),
+      getDraft: () => ({ ...draft, email: "typed since preview" }), save,
+    });
+    expect(save.mock.calls[0][1]).not.toHaveProperty("email");
+    expect(save.mock.calls[0][1]).not.toHaveProperty("phone");
+  });
+
   test("only fills still-empty approved fields, protecting edits made after preview", async () => {
     const preview = previewContactRefresh(person, [device()]);
     const save = jest.fn(async (_id: string, changes: ContactRefreshChanges) => ({ contact: { ...person, ...changes }, appliedFields: Object.keys(changes) as any }));

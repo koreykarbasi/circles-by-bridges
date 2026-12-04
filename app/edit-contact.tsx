@@ -347,10 +347,10 @@ function EditContactForm({ contact, focusBirthday }: { contact: Contact; focusBi
           contactId={contact.id}
           draft={{ phone, email, birthday, photoUri }}
           onApplied={changes => {
-            if (changes.phone) setPhone(previous => previous.trim() ? previous : changes.phone!);
-            if (changes.email) setEmail(previous => previous.trim() ? previous : changes.email!);
-            if (changes.birthday) setBirthday(previous => previous.trim() ? previous : changes.birthday!);
-            if (changes.photoUri) setPhotoUri(previous => previous?.trim() ? previous : changes.photoUri!);
+            if (changes.phone) setPhone(changes.phone);
+            if (changes.email) setEmail(changes.email);
+            if (changes.birthday) setBirthday(changes.birthday);
+            if (changes.photoUri) setPhotoUri(changes.photoUri);
           }}
         />
 

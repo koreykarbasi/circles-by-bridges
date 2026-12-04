@@ -9,7 +9,7 @@ import { clearElevation, invalidateElevationCache } from "./checkin-state";
 import { isContactOnCooldown } from "@shared/contact-cooldown";
 import { queryClient } from "./query-client";
 import type { CircleMove } from "@shared/circle-moves";
-import type { ContactRefreshChanges, RefreshField } from "@shared/contact-refresh";
+import type { ContactRefreshChanges, RefreshField, RefreshValues } from "@shared/contact-refresh";
 
 const fetchFn = Platform.OS === "web" ? globalThis.fetch : expoFetch;
 
@@ -29,7 +29,7 @@ interface ContactsContextValue {
   reorderCircleContacts: (circleLevel: 1 | 2 | 3 | 4, orderedIds: string[]) => Promise<void>;
   setContactCooldown: (id: string, active: boolean) => Promise<void>;
   moveContacts: (moves: CircleMove[]) => Promise<void>;
-  fillContactFields: (id: string, changes: ContactRefreshChanges) => Promise<{ contact: Contact; appliedFields: RefreshField[] }>;
+  fillContactFields: (id: string, changes: ContactRefreshChanges, expected?: RefreshValues) => Promise<{ contact: Contact; appliedFields: RefreshField[] }>;
   addReachOutReminder: (id: string, date: string) => Promise<CustomReminder>;
 }
 
@@ -64,8 +64,8 @@ export function ContactsProvider({ children }: { children: ReactNode }) {
     await queryClient.invalidateQueries({ queryKey: ["/api/suggestions/priority"] });
   }, []);
 
-  const fillContactFields = useCallback(async (id: string, changes: ContactRefreshChanges) => {
-    const response = await apiRequest("POST", `/api/contacts/${id}/refresh-from-phone`, changes);
+  const fillContactFields = useCallback(async (id: string, changes: ContactRefreshChanges, expected?: RefreshValues) => {
+    const response = await apiRequest("POST", `/api/contacts/${id}/refresh-from-phone`, expected ? { changes, expected } : changes);
     const result = await response.json() as { contact: Contact; appliedFields: RefreshField[] };
     setContacts(previous => previous.map(contact => contact.id === id ? result.contact : contact));
     await queryClient.invalidateQueries({ queryKey: ["/api/suggestions/priority"] });

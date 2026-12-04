@@ -48,6 +48,24 @@ test("if another edit filled a field since preview, the server keeps it and repo
   expect(tx.update).not.toHaveBeenCalled();
 });
 
+test("explicit replacement refresh updates populated fields under the same lock, not unrelated details", async () => {
+  const result = await fillContactFromPhone("owner", "contact", {
+    email: "new@example.test", phone: "456", photoUri: "data:image/png;base64,photo",
+  }, current);
+  expect(result?.contact).toMatchObject({
+    email: "new@example.test", phone: "456", photoUri: "data:image/png;base64,photo",
+    circleLevel: 4, notes: "Private", lastContacted: "2026-01-01",
+  });
+  expect(result?.appliedFields).toEqual(["email", "phone", "photoUri"]);
+});
+
+test("replacement refresh does not overwrite a concurrent edit", async () => {
+  row.email = "concurrent@example.test";
+  const result = await fillContactFromPhone("owner", "contact", { email: "phone@example.test" }, current);
+  expect(result?.appliedFields).toEqual([]);
+  expect(tx.update).not.toHaveBeenCalled();
+});
+
 test("a missing or inaccessible contact causes no write", async () => {
   row = undefined;
   expect(await fillContactFromPhone("other-user", "contact", { phone: "123" })).toBeUndefined();
@@ -94,6 +112,17 @@ describe("additive refresh endpoint", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
       contact: { email: "mine@example.test", phone: "123", circleLevel: 4 }, appliedFields: ["phone"],
+    });
+  });
+  test("accepts explicit replacement previews without changing legacy fill-only requests", async () => {
+    const response = await post({
+      changes: { email: "updated@example.test", photoUri: "data:image/png;base64,photo" },
+      expected: { email: current.email, phone: null, photoUri: null, birthday: "" },
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      contact: { email: "updated@example.test", photoUri: "data:image/png;base64,photo" },
+      appliedFields: ["email", "photoUri"],
     });
   });
   test("does not reveal a contact from another account", async () => {

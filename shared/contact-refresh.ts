@@ -22,6 +22,8 @@ export interface ContactRefreshPreview {
   name: string;
   changes: ContactRefreshChanges;
   reason?: string;
+  expected?: RefreshValues;
+  draftSnapshot?: RefreshValues;
 }
 
 export const isEmptyContactField = (value: string | null | undefined) => !value?.trim();
@@ -69,22 +71,45 @@ export function fillOnlyEmptyChanges(
   return changes;
 }
 
+/** An approved replacement must not overwrite edits made since its preview. */
+export function unchangedRefreshChanges(
+  current: RefreshValues, proposed: ContactRefreshChanges, expected: RefreshValues,
+): ContactRefreshChanges {
+  const changes: ContactRefreshChanges = {};
+  for (const field of REFRESH_FIELDS) {
+    const value = proposed[field]?.trim();
+    if (value && (current[field] ?? "") === (expected[field] ?? "") && current[field] !== value) {
+      changes[field] = value;
+    }
+  }
+  return changes;
+}
+
 export function previewContactRefresh(
   contact: RefreshContact,
   devices: readonly RefreshDeviceContact[],
   draft?: RefreshValues,
+  replaceExisting = false,
 ): ContactRefreshPreview {
   const match = matchPhoneContact(contact, devices);
   if (!match.contact) return { contactId: contact.id, name: contact.name, changes: {}, reason: match.reason };
   const device = match.contact;
-  const changes = fillOnlyEmptyChanges(contact, {
+  const proposed = {
     email: device.emails.find(e => !!e.trim()),
     phone: device.phones.find(p => !!p.trim()),
     photoUri: device.photoUri,
     birthday: device.birthday,
-  }, draft);
+  };
+  const changes = replaceExisting
+    ? unchangedRefreshChanges({ ...contact, ...draft }, proposed, { ...contact, ...draft })
+    : fillOnlyEmptyChanges(contact, proposed, draft);
   return {
     contactId: contact.id, name: contact.name, changes,
-    reason: Object.keys(changes).length ? undefined : "No empty fields to fill from this phone contact.",
+    ...(replaceExisting ? {
+      expected: Object.fromEntries(REFRESH_FIELDS.map(field => [field, contact[field] ?? null])),
+      draftSnapshot: { ...draft },
+    } : {}),
+    reason: Object.keys(changes).length ? undefined : replaceExisting
+      ? "Details already match this phone contact." : "No empty fields to fill from this phone contact.",
   };
 }

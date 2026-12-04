@@ -77,21 +77,22 @@ beforeEach(() => {
 test("preview shows exact proposed values; Cancel writes nothing", async () => {
   const h = harness({ contactId: "one" });
   await h.click("Refresh from phone contacts");
-  expect(text(h.render())).toContain("Email · Empty → alex@example.test");
-  expect(text(h.render())).toContain("Birthday · Empty → 01/02");
+  expect(text(h.render())).toContain("Email · Update to alex@example.test");
+  expect(text(h.render())).toContain("Birthday · Update to 01/02");
   expect(mockSave).not.toHaveBeenCalled();
   await h.click("Cancel");
   expect(elements(h.render()).find(e => e.type === "Modal").props.visible).toBe(false);
   expect(mockSave).not.toHaveBeenCalled();
 });
-test("Apply saves only previewed empty fields and reports results", async () => {
+test("Apply replaces previewed existing details and updates the editor", async () => {
   const onApplied = jest.fn();
   const h = harness({ contactId: "one", draft: { phone: "Unsaved phone" }, onApplied });
   await h.click("Refresh from phone contacts");
-  expect(text(h.render())).not.toContain("Empty → 123");
+  expect(text(h.render())).toContain("Phone · Update to 123");
   await h.click("Apply changes");
-  expect(mockSave).toHaveBeenCalledWith("one", { email: "alex@example.test", birthday: "01/02" });
-  expect(onApplied).toHaveBeenCalledWith({ email: "alex@example.test", birthday: "01/02" });
+  expect(mockSave).toHaveBeenCalledWith("one", { email: "alex@example.test", phone: "123", birthday: "01/02" },
+    { email: null, phone: "", photoUri: null, birthday: "" });
+  expect(onApplied).toHaveBeenCalledWith({ email: "alex@example.test", phone: "123", birthday: "01/02" });
   expect(text(h.render())).toContain("1 contact updated");
   await h.click("Done");
   expect(elements(h.render()).find(e => e.type === "Modal").props.visible).toBe(false);
@@ -101,7 +102,8 @@ test("revalidates context changes between preview and Apply", async () => {
   await h.click("Refresh from phone contacts");
   mockContacts[0] = { ...mockContacts[0], email: "New saved email" };
   await h.click("Apply changes");
-  expect(mockSave).toHaveBeenCalledWith("one", { phone: "123", birthday: "01/02" });
+  expect(mockSave).toHaveBeenCalledWith("one", { phone: "123", birthday: "01/02" },
+    { email: null, phone: "", photoUri: null, birthday: "" });
 });
 test("bulk preview lists unmatched names and handles limited permission without guessing", async () => {
   mockContacts.push({ id: "two", name: "Unknown" });

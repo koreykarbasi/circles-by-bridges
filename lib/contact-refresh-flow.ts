@@ -1,5 +1,6 @@
 import {
   fillOnlyEmptyChanges,
+  unchangedRefreshChanges,
   type ContactRefreshChanges,
   type ContactRefreshPreview,
   type RefreshContact,
@@ -20,7 +21,7 @@ export async function applyContactRefreshPreview(
   deps: {
     getContact: (id: string) => RefreshContact | undefined;
     getDraft?: (id: string) => RefreshValues | undefined;
-    save: (id: string, changes: ContactRefreshChanges) => Promise<{ contact: RefreshContact; appliedFields: RefreshField[] }>;
+    save: (id: string, changes: ContactRefreshChanges, expected?: RefreshValues) => Promise<{ contact: RefreshContact; appliedFields: RefreshField[] }>;
     onApplied?: (id: string, changes: ContactRefreshChanges) => void;
   },
 ): Promise<ContactRefreshResult[]> {
@@ -32,7 +33,13 @@ export async function applyContactRefreshPreview(
       continue;
     }
     const current = deps.getContact(entry.contactId);
-    const changes = current ? fillOnlyEmptyChanges(current, entry.changes, deps.getDraft?.(entry.contactId)) : {};
+    const draft = deps.getDraft?.(entry.contactId);
+    let changes = current ? entry.expected
+      ? unchangedRefreshChanges(current, entry.changes, entry.expected)
+      : fillOnlyEmptyChanges(current, entry.changes, draft) : {};
+    if (entry.expected && draft) {
+      changes = unchangedRefreshChanges(draft, changes, entry.draftSnapshot ?? {});
+    }
     if (!Object.keys(changes).length) {
       results.push({ ...base, status: "skipped", message: current
         ? "Details changed since preview; nothing was overwritten."
@@ -40,7 +47,9 @@ export async function applyContactRefreshPreview(
       continue;
     }
     try {
-      const saved = await deps.save(entry.contactId, changes);
+      const saved = entry.expected
+        ? await deps.save(entry.contactId, changes, entry.expected)
+        : await deps.save(entry.contactId, changes);
       const applied: ContactRefreshChanges = {};
       for (const field of saved.appliedFields) {
         const value = saved.contact[field];

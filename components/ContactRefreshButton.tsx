@@ -42,9 +42,9 @@ export function ContactRefreshButton({ contactId, draft, onApplied }: Props) {
     setError("");
     setPhase("loading");
     try {
-      const phone = await loadPhoneContactsForRefresh();
       const targets = latest.current.contacts.filter(c => !contactId || c.id === contactId);
-      setPreview(targets.map(c => previewContactRefresh(c, phone.contacts, contactId ? latest.current.draft : undefined)));
+      const phone = await loadPhoneContactsForRefresh(targets);
+      setPreview(targets.map(c => previewContactRefresh(c, phone.contacts, contactId ? latest.current.draft : undefined, !!contactId)));
       setLimited(phone.limited);
       setResults([]);
       setPhase("preview");
@@ -70,7 +70,9 @@ export function ContactRefreshButton({ contactId, draft, onApplied }: Props) {
       const outcome = await applyContactRefreshPreview(preview, {
         getContact: id => latest.current.contacts.find(c => c.id === id),
         getDraft: id => id === contactId ? latest.current.draft : undefined,
-        save: (id, changes) => latest.current.fillContactFields(id, changes),
+        save: (id, changes, expected) => expected
+          ? latest.current.fillContactFields(id, changes, expected)
+          : latest.current.fillContactFields(id, changes),
         onApplied: (id, changes) => { if (id === contactId) latest.current.onApplied?.(changes); },
       });
       setResults(outcome);
@@ -93,7 +95,7 @@ export function ContactRefreshButton({ contactId, draft, onApplied }: Props) {
         {busy ? <ActivityIndicator color={colors.primary} /> : <Ionicons name="sync-outline" size={20} color={colors.primary} />}
         <View style={{ flex: 1 }}>
           <Text style={[styles.label, { color: colors.text }]}>{phase === "loading" ? "Reading phone contacts…" : title}</Text>
-          <Text style={[styles.body, bodyColor]}>Preview and fill missing details only</Text>
+          <Text style={[styles.body, bodyColor]}>{contactId ? "Preview and update details from your phone" : "Preview and fill missing details only"}</Text>
         </View>
         <Ionicons name="chevron-forward" size={16} color={colors.textSecondary} />
       </Pressable>
@@ -105,7 +107,7 @@ export function ContactRefreshButton({ contactId, draft, onApplied }: Props) {
             <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>{phase === "result" ? "Refresh results" : "Preview contact refresh"}</Text>
             <Text style={[styles.body, bodyColor, { marginVertical: 12 }]}>
               {phase === "result" ? `${updatedCount} ${updatedCount === 1 ? "contact" : "contacts"} updated. Review individual results below.`
-                : `${changeCount} ${changeCount === 1 ? "contact has" : "contacts have"} missing details to fill. Nothing is saved until you apply.`}
+                : `${changeCount} ${changeCount === 1 ? "contact has" : "contacts have"} ${contactId ? "details to update" : "missing details to fill"}. Nothing is saved until you apply.${contactId ? " Existing phone, email, photo and birthday may be replaced. Missing phone-contact fields are kept unchanged." : ""}`}
             </Text>
             {limited && <Text style={[styles.body, bodyColor, { marginBottom: 12 }]}>Bridges can only see the phone contacts you've shared. To include others, allow more Contacts access in device Settings.</Text>}
             <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={{ paddingBottom: 16 }}>
@@ -123,7 +125,7 @@ export function ContactRefreshButton({ contactId, draft, onApplied }: Props) {
                     if (!value) return null;
                     return (
                       <View key={field} style={{ marginTop: 8 }}>
-                        <Text style={[styles.body, bodyColor]}>{fieldLabels[field]} · Empty → {field === "photoUri" ? "Phone contact photo" : value}</Text>
+                        <Text style={[styles.body, bodyColor]}>{fieldLabels[field]} · {entry.expected ? "Update to" : "Empty →"} {field === "photoUri" ? "Phone contact photo" : value}</Text>
                         {field === "photoUri" && <Image accessibilityLabel={`New photo for ${entry.name}`} source={{ uri: value }} style={styles.photo} />}
                       </View>
                     );
