@@ -177,6 +177,7 @@ export function shell(title, body, isAdmin = false) {
     <header class="top">
       <div class="brand"><small>Bridges · Toronto</small>Public Hangouts</div>
       ${window.V3_SANDBOX ? '<div class="sandbox" role="note">ISOLATED SANDBOX · Test data only</div>' : ""}
+      ${state.status?.previewOnly ? '<div class="sandbox" role="note">PRIVATE TEST · Fictional participants and venues. No reservations or real emails. Do not travel.</div>' : ""}
       <button class="btn ghost" data-action="logout">Sign out</button>
     </header>
     <div class="layout">

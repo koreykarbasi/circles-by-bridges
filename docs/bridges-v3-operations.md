@@ -62,7 +62,19 @@ Completed/cancelled event records, invitations, feedback, reports, delivery reco
 
 Do not run the fictional-account sandbox in production or point it at Supabase. The sandbox schema script refuses external targets by construction: the launcher uses the local Unix socket explicitly.
 
-Real deployment needs a separately configured `BRIDGES_V3_DATABASE_URL`, with reviewed V3-only schema setup, encryption/connection settings appropriate to its provider, backup/recovery verification, admin assignment, and deliverability checks. The feature will not silently fall back to `SUPABASE_URL` or `DATABASE_URL`.
+Real deployment needs isolated V3 storage, reviewed V3-only schema setup, backup/recovery verification, admin assignment, and deliverability checks. Configure a separate `BRIDGES_V3_DATABASE_URL`, or explicitly select the managed database as described below. There is no silent fallback to the legacy app database.
+
+### Owner-only testing in the next native release
+
+The owner requested testing inside the App Store app, visible only to their existing account. This is separate from the development-only fictional-account web sandbox.
+
+- `BRIDGES_V3_ALLOWED_USER_IDS` is the server-side allowlist of existing Bridges account IDs. An empty list keeps the integrated feature disabled. Non-allowlisted accounts receive `enabled:false` and cannot read or mutate V3 data, even by directly requesting its APIs.
+- `BRIDGES_V3_OWNER_PREVIEW=1` marks the feature as a private fictional test. The native screen displays a warning and, after profile setup, a **Create test invitation** button. It generates five fictional compatible participants and a fictional venue; normal accept/decline/cancel behavior still applies.
+- Preview mode forcibly processes emails as stored previews; it never calls a provider, even if the ordinary outbound-email flag is accidentally enabled. Test invitations are not reservations and nobody should travel.
+- `BRIDGES_V3_USE_MANAGED_DATABASE=1` explicitly uses the runtime's managed `DATABASE_URL` for V3 only, while the existing app remains on `SUPABASE_URL`. The configuration rejects an absent external legacy database or an identical connection target. This does not copy, replace or migrate any existing app data.
+- The managed development table is declared separately in `server/public-hangouts/schema.ts`. Production schema changes belong to the normal Publish flow; there is no production migration script or startup DDL. An initial empty **row** is created transactionally on first use after the table exists.
+- Keep the existing app's Supabase schema and connection routing unchanged. Do not export the V3 table through the legacy Drizzle schema or run the legacy `db:push` against the new database.
+- Backend publishing and an updated native app are still required. Configuring workspace settings does not update the installed App Store application.
 
 Runtime controls:
 

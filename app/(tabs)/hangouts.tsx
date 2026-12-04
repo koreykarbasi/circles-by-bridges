@@ -18,7 +18,7 @@ import { HintTooltip } from "@/components/HintTooltip";
 import PublicHangoutsPanel from "@/components/public-hangouts/PublicHangoutsPanel";
 import { v3Request } from "@/lib/public-hangouts-api";
 
-type PublicStatus = { enabled: boolean; sandbox: boolean; isAdmin: boolean };
+type PublicStatus = { enabled: boolean; sandbox: boolean; isAdmin: boolean; previewOnly?: boolean };
 
 function HangoutCard({ plan, viewedAt }: { plan: HangoutPlan; viewedAt: string | undefined }) {
   const Colors = useThemeColors();
@@ -146,7 +146,7 @@ export default function HangoutsScreen() {
       </View>
 
       {showingPublic ? (
-        <PublicHangoutsPanel colors={Colors} />
+        <PublicHangoutsPanel colors={Colors} previewOnly={publicStatus?.previewOnly} isAdmin={publicStatus?.isAdmin} />
       ) : <ScrollView
         style={styles.scrollContainer}
         contentContainerStyle={[styles.scrollContent, { paddingBottom: 40 + (Platform.OS === "web" ? 34 : 0) }]}

@@ -13,7 +13,7 @@ import PublicHangoutsProfile from "./PublicHangoutsProfile";
 import { HangoutButton } from "./PublicHangoutControls";
 import { createPublicHangoutStyles } from "./styles";
 
-type Props = { colors: ThemeColors };
+type Props = { colors: ThemeColors; previewOnly?: boolean; isAdmin?: boolean };
 type Tab = "Offers" | "Upcoming" | "Past" | "Profile";
 type EditableProfile = Omit<PublicProfile, "userId" | "suspended" | "updatedAt">;
 type Participant = { userId: string; displayName: string };
@@ -39,7 +39,7 @@ function emptyProfile(): EditableProfile {
   };
 }
 
-export default function PublicHangoutsPanel({ colors }: Props) {
+export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdmin = false }: Props) {
   const styles = useMemo(() => createPublicHangoutStyles(colors), [colors]);
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
   const [dashboard, setDashboard] = useState<MemberDashboard | null>(null);
@@ -302,6 +302,36 @@ export default function PublicHangoutsPanel({ colors }: Props) {
           A small group of 5–8 age-compatible adults. No swiping, no voting. Free pilot; pay your own disclosed venue costs.
         </Text>
       </View>
+
+      {previewOnly && (
+        <View style={styles.notice}>
+          <Text style={styles.sectionTitle}>Private test · only your account</Text>
+          <Text style={styles.body}>
+            Participants and venues are fictional. No real reservations, payments or emails are made. Do not travel to a test event.
+          </Text>
+          <Text style={styles.muted}>Save your profile and preferences first, then create a test invitation to try accepting, declining or cancelling.</Text>
+          {!!dashboard?.profile && (
+            <HangoutButton
+              label="Create test invitation"
+              colors={colors}
+              disabled={saving || dashboard.profile.status !== "active"}
+              onPress={() => {
+                setTab("Offers");
+                void runAction(() => v3Request("POST", "/preview/offer", {}), "Your fictional test invitation is ready.");
+              }}
+            />
+          )}
+          {isAdmin && (
+            <>
+              <HangoutButton label="Open admin console" colors={colors} onPress={() => {
+                const url = new URL("/public-hangouts/admin", publicHangoutsBase()).toString();
+                void Linking.openURL(url).catch(() => setError("Could not open the admin console. Please try again."));
+              }} />
+              <Text style={styles.muted}>Your browser may ask you to sign in to Bridges again.</Text>
+            </>
+          )}
+        </View>
+      )}
 
       {error ? (
         <View accessibilityRole="alert" style={styles.error}>

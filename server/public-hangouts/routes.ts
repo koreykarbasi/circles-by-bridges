@@ -8,20 +8,29 @@ import { PublicHangoutsService } from "./service";
 import { PublicError } from "./validation";
 import { processDeliveries, type DeliveryTransport } from "./delivery";
 import { allowedPublicOrigin } from "./origin";
+import { createPrivateTestOffer } from "./private-preview";
 
 export interface RouteOptions {
   enabled: boolean; sandbox: boolean; service?: PublicHangoutsService;
   isAdmin: (userId: string) => boolean; transport: DeliveryTransport;
   webBase?: string; authBase?: string;
+  canAccess?: (userId: string) => boolean;
+  previewOnly?: boolean;
 }
 export function registerPublicRoutes(app: Express, options: RouteOptions) {
   const root = "/api/v3/public-hangouts", router = express.Router();
   const webBase = options.webBase || "";
-  const isAdmin = (req: Request) => !!req.session?.userId && options.isAdmin(req.session.userId);
+  const allowed = (req: Request) => !options.canAccess || !!req.session?.userId && options.canAccess(req.session.userId);
+  const enabledFor = (req: Request) => options.enabled && allowed(req);
+  const isAdmin = (req: Request) => enabledFor(req) && !!req.session?.userId && options.isAdmin(req.session.userId);
   router.use((_req, res, next) => { res.setHeader("Cache-Control", "no-store"); next(); });
-  router.get("/status", (req, res) => res.json({ enabled: options.enabled, sandbox: options.sandbox, isAdmin: isAdmin(req) }));
+  router.get("/status", (req, res) => res.json({
+    enabled: enabledFor(req), sandbox: options.sandbox, isAdmin: isAdmin(req),
+    ...(options.previewOnly && enabledFor(req) ? { previewOnly: true } : {}),
+  }));
   router.use((_req, res, next) => options.enabled && options.service ? next() : res.status(404).json({ message: "Public Hangouts is not enabled." }));
   router.use((req, res, next) => req.session?.userId ? next() : res.status(401).json({ message: "Sign in to continue." }));
+  router.use((req, res, next) => allowed(req) ? next() : res.status(404).json({ message: "Public Hangouts is not enabled." }));
   // Same-origin web requests plus native clients. Reject cross-site authenticated writes.
   router.use((req, res, next) => {
     if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
@@ -42,6 +51,9 @@ export function registerPublicRoutes(app: Express, options: RouteOptions) {
   router.get("/me", action(req => service.member(uid(req))));
   router.put("/profile", action(req => service.saveProfile(uid(req), req.body)));
   router.delete("/profile", action(req => service.erase(uid(req))));
+  if (options.previewOnly) {
+    router.post("/preview/offer", action(req => createPrivateTestOffer(service, uid(req))));
+  }
   router.post("/offers/:id/respond", action(req => service.respond(uid(req), param(req, "id"), z.object({ action: z.enum(["accept", "decline", "cancel"]) }).parse(req.body).action)));
   router.get("/events/:id/participants", action(req => service.participants(uid(req), param(req, "id"))));
   router.post("/events/:id/feedback", action(req => service.feedback(uid(req), param(req, "id"), req.body)));
@@ -69,7 +81,7 @@ export function registerPublicRoutes(app: Express, options: RouteOptions) {
   router.post("/admin/profiles/:id/suspend", action(req => service.suspend(uid(req), param(req, "id"), z.object({ suspended: z.boolean() }).parse(req.body).suspended)));
   router.post("/admin/offers/:id/attendance", action(req => service.attendance(uid(req), param(req, "id"), z.object({ attendance: z.enum(["attended", "no_show", "unknown"]) }).parse(req.body).attendance)));
   router.post("/admin/reports/:id/review", action(req => service.review(uid(req), param(req, "id"), z.object({ note: z.string().trim().min(1).max(2000) }).parse(req.body).note)));
-  router.post("/admin/tick", action(() => processDeliveries(service, options.transport, options.sandbox)));
+  router.post("/admin/tick", action(() => processDeliveries(service, options.transport, options.sandbox || options.previewOnly)));
   router.use((error: unknown, _req: Request, res: express.Response, _next: express.NextFunction) => {
     if (error instanceof z.ZodError) return res.status(400).json({ message: error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ") });
     if (error instanceof PublicError) return res.status(error.status).json({ message: error.message });

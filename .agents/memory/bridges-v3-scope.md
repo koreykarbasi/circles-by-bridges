@@ -44,3 +44,9 @@ Hearts are deferred to a later version.
 **Why:** The user explicitly chose “Keep hearts for later” when asked whether the first MVP should include them.
 
 **How to apply:** Do not add heart balances, penalties, or heart-loss messaging to the free MVP.
+
+The owner wants to test Public Hangouts inside the next App Store app version, visible only to their own account—not merely through the design canvas.
+
+**Why:** The user corrected the canvas-testing interpretation and explicitly selected “Only my account” when asked who should see it.
+
+**How to apply:** Enforce access on the server as well as in the UI. Keep private testing clearly fictional and separate from a public pilot. Do not treat this permission as authorization to publish or start an App Store build.
