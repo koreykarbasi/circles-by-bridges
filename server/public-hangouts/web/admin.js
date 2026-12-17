@@ -85,11 +85,12 @@ function proposalPanel() {
           <span class="badge">${proposal.eligibleCount} eligible · score ${proposal.score}</span>
           <h3>${escapeHtml(ACTIVITY_NAMES[proposal.activity] || proposal.activity)} · ${formatDate(proposal.date)}</h3>
           <p>${escapeHtml(venuesById.get(proposal.venueId)?.region || "Region not listed")}</p>
-          <p>${escapeHtml(proposal.window)} · ${escapeHtml(proposal.ageRange)} · ${escapeHtml(proposal.language)}</p>
-          <p>${escapeHtml(proposal.candidates.map(candidate => `${candidate.displayName} (${candidate.age})`).join(", "))}</p>
+          <p>${escapeHtml(proposal.window)} · ${escapeHtml(proposal.ageRange)} · ${escapeHtml(proposal.language)} · avg ${proposal.averageHearts ?? 3}/3 hearts</p>
+          <p>${escapeHtml(proposal.candidates.map(candidate => `${candidate.displayName} (${candidate.age}, ${candidate.hearts ?? 3}♥)`).join(", "))}</p>
           <details>
             <summary>Why this group?</summary>
-            <p>Category ${proposal.candidates[0]?.breakdown.category ?? "—"} · region ${proposal.candidates[0]?.breakdown.region ?? "—"} · time ${proposal.candidates[0]?.breakdown.time ?? "—"} · interests ${proposal.candidates[0]?.breakdown.interests ?? "—"} · social style ${proposal.candidates[0]?.breakdown.socialStyle ?? "—"}</p>
+            <p>Category ${proposal.candidates[0]?.breakdown.category ?? "—"} · region ${proposal.candidates[0]?.breakdown.region ?? "—"} · time ${proposal.candidates[0]?.breakdown.time ?? "—"} · interests ${proposal.candidates[0]?.breakdown.interests ?? "—"} · social style ${proposal.candidates[0]?.breakdown.socialStyle ?? "—"} · hearts ${proposal.candidates[0]?.breakdown.hearts ?? "—"} · compatibility ${proposal.candidates[0]?.breakdown.compatibility ?? "—"}</p>
+            <p>Gender balance ${proposal.genderBalanceScore ?? "—"}% · venue score ${proposal.venueScore ?? "—"}%</p>
             <p>${escapeHtml((proposal.warnings || []).join(" · ") || "No warnings")}</p>
           </details>
           ${button("Create draft event", "event-from-proposal", "secondary", `data-index="${index}"`)}
@@ -101,16 +102,22 @@ function proposalPanel() {
 
 function eventCard(event) {
   const offers = event.offers || [];
-  const attendanceRows = offers.map(offer => `
+  const profilesById = new Map((state.admin?.profiles || []).map(p => [p.userId, p]));
+  const perf = state.admin?.eventPerformance?.[event.id];
+  const attendanceRows = offers.map(offer => {
+    const member = profilesById.get(offer.userId);
+    const label = member ? `${member.displayName} (${member.hearts ?? 3}/3 hearts)` : offer.userId;
+    return `
     <div class="inline">
-      ${escapeHtml(offer.userId)} · ${escapeHtml(offer.status)} · ${escapeHtml(offer.attendance || "not recorded")}
-      ${event.status === "completed" ? `
-        <select aria-label="Attendance for ${escapeHtml(offer.userId)}" data-attendance="${escapeHtml(offer.id)}">
+      ${escapeHtml(label)} · ${escapeHtml(offer.status)} · ${escapeHtml(offer.attendance || "not recorded")}
+      ${event.status === "completed" && offer.status === "accepted" ? `
+        <select aria-label="Attendance for ${escapeHtml(label)}" data-attendance="${escapeHtml(offer.id)}">
           <option value="unknown" ${offer.attendance === "unknown" || !offer.attendance ? "selected" : ""}>Unknown</option>
           <option value="attended" ${offer.attendance === "attended" ? "selected" : ""}>Attended</option>
-          <option value="no_show" ${offer.attendance === "no_show" ? "selected" : ""}>No show</option>
+          <option value="no_show" ${offer.attendance === "no_show" ? "selected" : ""}>No show (-1 heart)</option>
         </select>` : ""}
-    </div>`).join("");
+    </div>`;
+  }).join("");
 
   let actions = "";
   if (event.status === "draft") {
@@ -135,6 +142,7 @@ function eventCard(event) {
     <h3>${escapeHtml(ACTIVITY_NAMES[event.activity] || event.activity)} · ${formatDate(event.date)}</h3>
     <p>${escapeHtml(event.venue?.name)} · ${escapeHtml(event.venue?.region)} · ${escapeHtml(event.window)}</p>
     <p>${offers.length} offers · capacity ${event.capacity} · ${escapeHtml(event.matchingSnapshot?.ageRange || "")}</p>
+    ${perf && perf.responseCount > 0 ? `<p class="meta">Performance: predicted ${perf.predictedScore} · event ${perf.averageEventRating ?? "—"}/3 (${perf.responseCount} ratings)${perf.averageVenueRating ? ` · venue ${perf.averageVenueRating}/3` : ""}</p>` : ""}
     ${offers.length ? `<details><summary>Offers & attendance</summary>${attendanceRows}</details>` : ""}
     ${actions}
   </article>`;
@@ -144,16 +152,38 @@ function eventList(events) {
   return `<div class="grid">${events.map(eventCard).join("") || '<div class="empty">No events match this view.</div>'}</div>`;
 }
 
+function venueOutreachTemplate(venue) {
+  return `Subject: Partnership Opportunity: Consistent Bookings with Bridges
+
+Hi ${venue.name} Team,
+
+I'm reaching out on behalf of Bridges, a community app dedicated to helping adults in Toronto build new friendships through small-group events at great local venues like ${venue.name}.
+
+We organize curated small-group events for 5–8 people, and we're looking to partner with dependable local venues where we can consistently bring new customers. All we ask is for a simple commitment: when we confirm a date, time, and headcount, you guarantee a reservation for our group and help them find each other.
+
+In return, you'll gain reliable group bookings with no guesswork or last-minute cancellations. We handle group coordination so you can focus on great hospitality.
+
+If you're open to it, I'd love to set up a quick call to discuss smooth recurring reservations.
+
+Thanks so much,
+Bridges Team · buildmybridges.com`;
+}
+
 function venueCard(venue) {
+  const rating = state.admin?.venueRatings?.[venue.id];
+  const ratingText = rating?.count ? `Member rating ${rating.average}/3 (${rating.count})` : "No member ratings yet";
+  const mapsText = venue.mapsRating ? ` · Maps ${venue.mapsRating}/5${venue.mapsReviewCount ? ` (${venue.mapsReviewCount} reviews)` : ""}` : "";
   return `<article class="card">
     <span class="badge ${venue.active ? "green" : ""}">${venue.active ? "Active" : "Inactive"}</span>
     <h3>${escapeHtml(venue.name)}</h3>
     <p>${escapeHtml(venue.address)} · ${escapeHtml(venue.region)}, ${escapeHtml(venue.city)}</p>
     <p>${escapeHtml((venue.activities || []).map(id => ACTIVITY_NAMES[id] || id).join(", "))}</p>
     <p>Capacity ${venue.capacity} · typical spend ${formatMoney(venue.expectedSpend)}</p>
+    <p class="meta">${escapeHtml(ratingText)}${escapeHtml(mapsText)}</p>
     <p class="meta">${escapeHtml((venue.dietarySupport || []).join(", "))} · ${escapeHtml((venue.accessibilitySupport || []).join(", "))}</p>
     <div class="actions">
       ${button("Edit venue", "venue-edit", "secondary", `data-id="${escapeHtml(venue.id)}"`)}
+      ${button("Copy outreach email", "venue-outreach", "ghost", `data-id="${escapeHtml(venue.id)}"`)}
       ${button(venue.active ? "Deactivate" : "Activate", "venue-active", "ghost", `data-id="${escapeHtml(venue.id)}" data-active="${!venue.active}"`)}
     </div>
   </article>`;
@@ -180,6 +210,8 @@ function venueForm() {
           <div class="field"><label for="venue-region">Region</label><select id="venue-region" name="region">${regionOptions}</select></div>
           ${formField("Capacity", "capacity", venue.capacity || 8, "number", 'min="5" max="8" required')}
           ${formField("Expected spend ($)", "expectedSpend", venue.expectedSpend || 0, "number", 'min="0" required')}
+          ${formField("Maps rating (1–5, optional)", "mapsRating", venue.mapsRating ?? "", "number", 'min="1" max="5" step="0.1"')}
+          ${formField("Maps review count (optional)", "mapsReviewCount", venue.mapsReviewCount ?? "", "number", 'min="0" step="1"')}
         </div>
         <div class="field"><label>Supported activities</label>${checkboxGroup("activities", ACTIVITIES.map(id => [id, ACTIVITY_NAMES[id]]), venue.activities || [])}</div>
         <div class="field"><label>Dietary support</label>${checkboxGroup("dietarySupport", DIETARY_OPTIONS, venue.dietarySupport || [])}</div>
@@ -197,47 +229,73 @@ function renderPeopleAndSafety(dashboard) {
   const profiles = dashboard.profiles || [];
   const reports = dashboard.reports || [];
   const feedback = dashboard.feedback || [];
+  const heartEvents = dashboard.heartEvents || [];
 
-  return `<h2>Profiles</h2>
+  return `<h2>Profiles & hearts</h2>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Member</th><th>Age</th><th>Preferences</th><th>Status</th><th>Action</th></tr></thead>
-        <tbody>${profiles.map(profile => `
+        <thead><tr><th>Member</th><th>Age</th><th>Hearts</th><th>Preferences</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>${profiles.map(profile => {
+          const hearts = profile.hearts ?? 3;
+          return `
           <tr>
-            <td>${escapeHtml(profile.displayName)}</td>
+            <td>${escapeHtml(profile.displayName)}${profile.gender ? `<br><span class="meta">${escapeHtml(profile.gender)}</span>` : ""}</td>
             <td>${ageAtDate(profile.birthDate)}</td>
+            <td><strong>${hearts} / 3</strong><div class="actions" style="margin-top:6px">
+              ${button("-1", "heart-adjust", "ghost", `data-id="${escapeHtml(profile.userId)}" data-delta="-1" ${hearts <= 0 ? "disabled" : ""}`)}
+              ${button("+1", "heart-adjust", "ghost", `data-id="${escapeHtml(profile.userId)}" data-delta="1" ${hearts >= 3 ? "disabled" : ""}`)}
+            </div></td>
             <td>${escapeHtml((profile.categories || []).join(", "))}<br>${escapeHtml((profile.regions || []).join(", "))}</td>
             <td>${escapeHtml(profile.status)}${profile.suspended ? " · suspended" : ""}<br>
               ${profile.suspended ? '<span class="badge">Suspended</span>' : ""}
+              ${hearts === 0 ? '<span class="badge">0 hearts</span>' : ""}
               ${!profile.guidelinesAccepted ? '<span class="badge">Guidelines missing</span>' : ""}
               ${!profile.emailOptIn ? '<span class="badge">Transactional email opt-out</span>' : ""}
               ${profile.status === "paused" ? '<span class="badge">Paused</span>' : ""}
             </td>
             <td>${button(profile.suspended ? "Restore" : "Suspend", "suspend", "secondary", `data-id="${escapeHtml(profile.userId)}" data-suspended="${!profile.suspended}"`)}</td>
-          </tr>`).join("")}
+          </tr>`;
+        }).join("")}
         </tbody>
       </table>
     </div>
     <h2 class="section">Safety reports</h2>
     <div class="grid">${reports.map(report => `
       <article class="card">
-        <span class="badge">${escapeHtml(report.status)}</span>
+        <span class="badge">${escapeHtml(report.status)}${report.heartDeducted ? " · -1 heart" : ""}</span>
         <h3>${escapeHtml(report.message)}</h3>
         <p class="meta">Event ${escapeHtml(report.eventId)} · member ${escapeHtml(report.userId)} · reported ${escapeHtml(report.reportedUserId || "not specified")}</p>
         ${report.status === "open" ? `
           <form data-review="${escapeHtml(report.id)}">
             <div class="field"><label>Admin review note</label><textarea name="note" required></textarea></div>
+            ${report.reportedUserId ? '<label class="choice" style="margin-bottom:10px"><input type="checkbox" name="deductHeart"> Deduct 1 heart from reported member</label>' : ""}
             <button class="btn">Mark reviewed</button>
           </form>` : `<p>${escapeHtml(report.adminNote || "")}</p>`}
-      </article>`).join("")}
+      </article>`).join("") || '<div class="empty">No safety reports yet.</div>'}
     </div>
     <h2 class="section">Member feedback</h2>
     <div class="grid">${feedback.map(item => `
       <article class="card">
-        <span class="badge">${item.enjoyed ? "Enjoyed" : "Not enjoyed"}${item.attendAgain ? " · would return" : ""}</span>
+        <span class="badge">${item.eventRating ? `${item.eventRating}/3 stars` : (item.enjoyed ? "Enjoyed" : "Not enjoyed")}${item.venueRating ? ` · venue ${item.venueRating}/3` : ""}${item.attendAgain ? " · would return" : ""}</span>
         <p>${escapeHtml(item.comment || "No written comment")}</p>
+        ${item.badIncident ? `<p class="error" style="padding:10px;text-align:left"><strong>Incident reported:</strong> ${escapeHtml(item.badIncident)}</p>` : ""}
         <small class="meta">Event ${escapeHtml(item.eventId)} · ${formatDate(item.createdAt)}</small>
       </article>`).join("") || '<div class="empty">No feedback yet.</div>'}
+    </div>
+    <h2 class="section">Heart history</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>When</th><th>Member</th><th>Change</th><th>Reason</th><th>Note</th></tr></thead>
+        <tbody>${heartEvents.map(entry => `
+          <tr>
+            <td>${escapeHtml(entry.at)}</td>
+            <td>${escapeHtml(entry.userId)}</td>
+            <td>${entry.delta > 0 ? `+${entry.delta}` : entry.delta} (now ${entry.heartsAfter}/3)</td>
+            <td>${escapeHtml(entry.reason)}</td>
+            <td>${escapeHtml(entry.note || "—")}</td>
+          </tr>`).join("") || '<tr><td colspan="5">No heart changes recorded yet.</td></tr>'}
+        </tbody>
+      </table>
     </div>`;
 }
 
@@ -344,6 +402,19 @@ export async function handleAdminAction(action, target, render, notify) {
     render();
     return true;
   }
+  if (action === "venue-outreach") {
+    const venue = (state.admin.venues || []).find(item => item.id === id);
+    if (venue) {
+      const text = venueOutreachTemplate(venue);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        notify(`Partnership email copied for ${venue.name}.`);
+      } else {
+        window.prompt("Copy venue outreach email:", text);
+      }
+    }
+    return true;
+  }
   if (action === "venue-active") {
     const venue = (state.admin.venues || []).find(item => item.id === id);
     if (venue) {
@@ -408,6 +479,14 @@ export async function handleAdminAction(action, target, render, notify) {
     }
     return true;
   }
+  if (action === "heart-adjust") {
+    const delta = Number(target.dataset.delta);
+    const note = window.prompt(`Optional note for ${delta > 0 ? "+1" : "-1"} heart adjustment`, "") ?? "";
+    await api(`/admin/profiles/${encodeURIComponent(id)}/hearts`, "POST", { delta, note });
+    await refreshDashboard();
+    notify("Member hearts updated.");
+    return true;
+  }
   if (action === "suspend") {
     await api(`/admin/profiles/${encodeURIComponent(id)}/suspend`, "POST", {
       suspended: target.dataset.suspended === "true",
@@ -443,6 +522,8 @@ export async function handleAdminSubmit(form, data, notify) {
       contact: data.get("contact"),
       callNotes: data.get("callNotes"),
       active: data.has("active"),
+      mapsRating: data.get("mapsRating") ? Number(data.get("mapsRating")) : undefined,
+      mapsReviewCount: data.get("mapsReviewCount") ? Number(data.get("mapsReviewCount")) : undefined,
     };
     await api(id ? `/admin/venues/${id}` : "/admin/venues", id ? "PUT" : "POST", payload);
     state.venueEdit = null;
@@ -451,7 +532,10 @@ export async function handleAdminSubmit(form, data, notify) {
     return true;
   }
   if (form.dataset.review) {
-    await api(`/admin/reports/${form.dataset.review}/review`, "POST", { note: data.get("note") });
+    await api(`/admin/reports/${form.dataset.review}/review`, "POST", {
+      note: data.get("note"),
+      deductHeart: data.has("deductHeart"),
+    });
     await refreshDashboard();
     notify("Report review saved.");
     return true;

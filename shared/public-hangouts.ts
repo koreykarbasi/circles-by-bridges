@@ -3,6 +3,8 @@ export const PUBLIC_CITY = "Toronto";
 export const PUBLIC_TIMEZONE = "America/Toronto";
 export const MIN_GROUP_SIZE = 5;
 export const MAX_GROUP_SIZE = 8;
+export const MAX_HEARTS = 3;
+export const STARTING_HEARTS = 3;
 export const REGIONS = ["Downtown", "Midtown", "North York", "Scarborough", "Etobicoke"] as const;
 export const CATEGORIES = [
   { id: "games", name: "Game nights", examples: ["Board games", "Trivia", "Escape rooms"] },
@@ -49,6 +51,28 @@ export type CategoryId = typeof CATEGORIES[number]["id"];
 export type ActivityId = typeof ACTIVITIES[number]["id"];
 export type TimeWindow = typeof WINDOWS[number]["id"];
 export type ProfileStatus = "active" | "paused" | "left";
+export type Gender = "male" | "female" | "non_binary" | "prefer_not_to_say";
+export type GenderPreference = "any" | "balanced" | "same_gender";
+export type RelationshipStatus = "single" | "partnered" | "married" | "prefer_not_to_say";
+export type ActivityLevel = "low" | "moderate" | "high";
+export type EducationLevel = "high_school" | "college" | "bachelors" | "graduate" | "other";
+export type AlcoholPreference = "never" | "socially" | "often" | "prefer_not_to_say";
+export type SmokingPreference = "none" | "occasional" | "regular" | "prefer_not_to_say";
+export type StarRating = 1 | 2 | 3;
+
+export interface HeartEvent {
+  id: string;
+  userId: string;
+  delta: number;
+  heartsAfter: number;
+  reason: "no_show" | "complaint_verified" | "admin_adjustment" | "restored";
+  note?: string;
+  eventId?: string;
+  reportId?: string;
+  actorId: string;
+  at: string;
+}
+
 export interface PublicProfile {
   userId: string;
   displayName: string;
@@ -68,6 +92,16 @@ export interface PublicProfile {
   guidelinesAccepted: boolean;
   status: ProfileStatus;
   suspended: boolean;
+  hearts?: number;
+  gender?: Gender;
+  genderPreference?: GenderPreference;
+  industry?: string;
+  relationshipStatus?: RelationshipStatus;
+  activityLevel?: ActivityLevel;
+  educationLevel?: EducationLevel;
+  alcohol?: AlcoholPreference;
+  smoking?: SmokingPreference;
+  personalityType?: string;
   updatedAt: string;
 }
 export interface Venue {
@@ -84,14 +118,25 @@ export interface Venue {
   contact: string;
   callNotes: string;
   active: boolean;
+  mapsRating?: number;
+  mapsReviewCount?: number;
 }
 export type EventStatus = "draft" | "venue_confirmed" | "offering" | "confirmed" | "completed" | "cancelled";
 export interface Candidate {
   userId: string;
   displayName: string;
   age: number;
+  hearts?: number;
   score: number;
-  breakdown: { category: number; region: number; time: number; interests: number; socialStyle: number };
+  breakdown: {
+    category: number;
+    region: number;
+    time: number;
+    interests: number;
+    socialStyle: number;
+    hearts?: number;
+    compatibility?: number;
+  };
 }
 export interface Proposal {
   key: string;
@@ -109,6 +154,9 @@ export interface Proposal {
   score: number;
   ageRange: string;
   language: string;
+  genderBalanceScore?: number;
+  venueScore?: number;
+  averageHearts?: number;
   warnings: string[];
 }
 export interface PublicEvent {
@@ -145,14 +193,20 @@ export interface PublicOffer {
   createdAt: string;
   respondedAt?: string;
   attendance?: "attended" | "no_show" | "unknown";
+  noShowHeartDeducted?: boolean;
 }
 export interface Feedback {
   id: string; eventId: string; userId: string; enjoyed: boolean;
   attendAgain: boolean; comment: string; createdAt: string;
+  eventRating?: StarRating;
+  venueRating?: StarRating;
+  badIncident?: string;
+  participantRatings?: Record<string, StarRating>;
 }
 export interface SafetyReport {
   id: string; eventId: string; userId: string; reportedUserId: string | null;
   message: string; status: "open" | "reviewed"; createdAt: string; adminNote?: string;
+  heartDeducted?: boolean;
 }
 export interface Block { userId: string; blockedUserId: string }
 export interface AuditEntry { id: string; actorId: string; action: string; entityId: string; at: string }
@@ -174,10 +228,13 @@ export interface PublicHangoutsState {
   audit: AuditEntry[];
   deliveries: Delivery[];
   suspensions: string[];
+  heartEvents?: HeartEvent[];
 }
 /** Safe member-facing projection: exact location/time is absent before reveal. */
 export interface MemberOffer {
   id: string; eventId: string; status: OfferStatus; deadline: string | null;
+  spotsRemaining: number;
+  waitlistPosition?: number;
   event: {
     title: string; activity: string; activityName: string; date: string;
     window: TimeWindow; timeWindowLabel: string; region: string; city: string;
@@ -187,26 +244,57 @@ export interface MemberOffer {
     cancellationReason?: string; calendarPath?: string;
   };
   canFeedback: boolean;
+  submittedFeedback?: {
+    eventRating?: StarRating;
+    venueRating?: StarRating;
+    enjoyed: boolean;
+    attendAgain: boolean;
+    comment: string;
+    badIncident?: string;
+  };
 }
 export interface MemberDashboard {
   profile: PublicProfile | null;
+  hearts: number;
+  heartHistory: HeartEvent[];
   offers: MemberOffer[];
   blocks: { userId: string; displayName: string }[];
+}
+export interface VenueRatingSummary {
+  average: number | null;
+  count: number;
+}
+export interface EventPerformanceSummary {
+  predictedScore: number;
+  averageEventRating: number | null;
+  averageVenueRating: number | null;
+  responseCount: number;
 }
 export interface AdminDashboard {
   profiles: PublicProfile[]; venues: Venue[];
   events: (PublicEvent & { offers: PublicOffer[] })[];
   reports: SafetyReport[]; feedback: Feedback[]; audit: AuditEntry[];
   deliveries: Delivery[];
+  heartEvents: HeartEvent[];
+  venueRatings: Record<string, VenueRatingSummary>;
+  eventPerformance: Record<string, EventPerformanceSummary>;
 }
 export const publicCatalog = {
   city: PUBLIC_CITY, timezone: PUBLIC_TIMEZONE, regions: REGIONS, categories: CATEGORIES,
   activities: ACTIVITIES, timeSlots: TIME_SLOTS, windows: WINDOWS,
   dietaryOptions: ["vegetarian", "vegan", "halal", "gluten-free", "nut-free"],
   accessibilityOptions: ["step-free", "accessible-washroom", "quiet-space"],
-  minGroupSize: MIN_GROUP_SIZE, maxGroupSize: MAX_GROUP_SIZE,
+  genderOptions: ["male", "female", "non_binary", "prefer_not_to_say"] as const,
+  genderPreferenceOptions: ["any", "balanced", "same_gender"] as const,
+  relationshipStatusOptions: ["single", "partnered", "married", "prefer_not_to_say"] as const,
+  activityLevelOptions: ["low", "moderate", "high"] as const,
+  educationLevelOptions: ["high_school", "college", "bachelors", "graduate", "other"] as const,
+  alcoholOptions: ["never", "socially", "often", "prefer_not_to_say"] as const,
+  smokingOptions: ["none", "occasional", "regular", "prefer_not_to_say"] as const,
+  minGroupSize: MIN_GROUP_SIZE, maxGroupSize: MAX_GROUP_SIZE, maxHearts: MAX_HEARTS,
   pricing: "Free pilot — pay your own disclosed venue costs.",
-  cancellationPolicy: "Cancel in the app as soon as your plans change. There is no Bridges booking fee in the pilot.",
+  cancellationPolicy: "Cancel in the app as soon as your plans change. Accepting and not showing up costs 1 heart.",
   revealPolicy: "Exact venue and time arrive by email at 8 am Toronto time on the event day, and appear here too.",
+  heartsPolicy: "Everyone starts with 3 hearts. Show up to keep your hearts and get priority for offers. Losing all 3 hearts pauses Public Hangouts access.",
 };
 export type PublicCatalog = typeof publicCatalog;

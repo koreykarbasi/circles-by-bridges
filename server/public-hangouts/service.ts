@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import type { AdminDashboard, PublicHangoutsState, PublicEvent } from "../../shared/public-hangouts";
+import { STARTING_HEARTS, type AdminDashboard, type EventPerformanceSummary, type PublicHangoutsState, type PublicEvent, type VenueRatingSummary } from "../../shared/public-hangouts";
 import type { PublicStore } from "./store";
-import { assertPublic, eventRequestSchema, proposalOptionsSchema, validateProfile, venueSchema } from "./validation";
-import { generateProposals, eligibleForEvent, proposalFor } from "./matching";
+import { assertPublic, eventRequestSchema, feedbackSchema, proposalOptionsSchema, validateProfile, venueSchema } from "./validation";
+import { generateProposals, eligibleForEvent, memberHearts, proposalFor } from "./matching";
 import { localInstant, withinWindow } from "./time";
-import { acceptedOffers, activeGroup, cancelEvent, createInvitation, erasePublicMember, eventOffers, heldOffers, queueDelivery, reconcile, recordAudit, withdrawMember, prunePastEvents } from "./lifecycle";
+import { acceptedOffers, activeGroup, applyHeartChange, cancelEvent, createInvitation, erasePublicMember, eventOffers, heldOffers, queueDelivery, reconcile, recordAudit, withdrawMember, prunePastEvents } from "./lifecycle";
 import { eventCalendar, memberProjection } from "./projections";
 import { z } from "zod";
 
@@ -23,7 +23,13 @@ export class PublicHangoutsService {
       assertPublic(old || this.newOffersAllowed, "New Public Hangouts participation is temporarily paused.");
       assertPublic(!old || parsed.birthDate === old.birthDate, "Birth date cannot be changed here. Contact support for a correction.");
       assertPublic(old || Object.keys(s.profiles).length < 1000, "The Toronto pilot is full. Please try again later.");
-      s.profiles[userId] = { ...parsed, userId, suspended: old?.suspended || s.suspensions.includes(userId), updatedAt: now.toISOString() };
+      s.profiles[userId] = {
+        ...parsed,
+        userId,
+        hearts: old ? memberHearts(old) : STARTING_HEARTS,
+        suspended: old?.suspended || s.suspensions.includes(userId),
+        updatedAt: now.toISOString(),
+      };
       if (parsed.status !== "active") withdrawMember(s, userId, now, this.newOffersAllowed, parsed.status === "left");
       recordAudit(s, userId, `profile_${parsed.status}`, userId, now);
       return s.profiles[userId];
@@ -150,12 +156,40 @@ export class PublicHangoutsService {
     });
   }
   admin(): Promise<AdminDashboard> {
-    return this.run(s => ({
-      profiles: Object.values(s.profiles), venues: Object.values(s.venues),
-      events: Object.values(s.events).map(e => ({ ...e, offers: eventOffers(s, e.id) })),
-      reports: s.reports, feedback: s.feedback, audit: s.audit.slice(-200).reverse(),
-      deliveries: s.deliveries.slice(-300).reverse(),
-    }));
+    return this.run(s => {
+      const venueRatings: Record<string, VenueRatingSummary> = {};
+      for (const venue of Object.values(s.venues)) {
+        const ratings = s.feedback
+          .filter(f => typeof f.venueRating === "number" && s.events[f.eventId]?.venue.id === venue.id)
+          .map(f => f.venueRating!);
+        venueRatings[venue.id] = {
+          average: ratings.length ? Math.round((ratings.reduce((a, b) => a + b, 0) / ratings.length) * 100) / 100 : null,
+          count: ratings.length,
+        };
+      }
+      const eventPerformance: Record<string, EventPerformanceSummary> = {};
+      for (const event of Object.values(s.events)) {
+        const fb = s.feedback.filter(f => f.eventId === event.id);
+        const evRatings = fb.map(f => f.eventRating ?? (f.enjoyed ? 3 : 1));
+        const vnRatings = fb.filter(f => typeof f.venueRating === "number").map(f => f.venueRating!);
+        eventPerformance[event.id] = {
+          predictedScore: event.matchingSnapshot?.score ?? 0,
+          averageEventRating: evRatings.length ? Math.round((evRatings.reduce((a, b) => a + b, 0) / evRatings.length) * 100) / 100 : null,
+          averageVenueRating: vnRatings.length ? Math.round((vnRatings.reduce((a, b) => a + b, 0) / vnRatings.length) * 100) / 100 : null,
+          responseCount: fb.length,
+        };
+      }
+      return {
+        profiles: Object.values(s.profiles).map(p => ({ ...p, hearts: memberHearts(p) })),
+        venues: Object.values(s.venues),
+        events: Object.values(s.events).map(e => ({ ...e, offers: eventOffers(s, e.id) })),
+        reports: s.reports, feedback: s.feedback, audit: s.audit.slice(-200).reverse(),
+        deliveries: s.deliveries.slice(-300).reverse(),
+        heartEvents: (s.heartEvents || []).slice(-200).reverse(),
+        venueRatings,
+        eventPerformance,
+      };
+    });
   }
   participants(userId: string, id: string) {
     return this.run((s, now) => {
@@ -169,8 +203,25 @@ export class PublicHangoutsService {
   feedback(userId: string, id: string, body: unknown) {
     return this.run((s, now) => {
       const e = this.event(s, id);
-      assertPublic(e.status === "completed" && acceptedOffers(s, id).some(o => o.userId === userId), "Feedback opens after an event you attended.", 403);
-      const data = z.object({ enjoyed: z.boolean(), attendAgain: z.boolean(), comment: z.string().trim().max(2000).default("") }).parse(body);
+      const accepted = acceptedOffers(s, id);
+      assertPublic(e.status === "completed" && accepted.some(o => o.userId === userId), "Feedback opens after an event you attended.", 403);
+      const parsed = feedbackSchema.parse(body);
+      if (parsed.participantRatings) {
+        const validPeers = new Set(accepted.map(o => o.userId).filter(uid => uid !== userId));
+        for (const peerId of Object.keys(parsed.participantRatings)) {
+          assertPublic(validPeers.has(peerId), "Compatibility ratings must reference other accepted participants from this event.");
+        }
+      }
+      const enjoyed = parsed.enjoyed ?? (parsed.eventRating! >= 2);
+      const data = {
+        enjoyed,
+        attendAgain: parsed.attendAgain,
+        comment: parsed.comment,
+        ...(parsed.eventRating ? { eventRating: parsed.eventRating } : {}),
+        ...(parsed.venueRating ? { venueRating: parsed.venueRating } : {}),
+        ...(parsed.badIncident ? { badIncident: parsed.badIncident } : {}),
+        ...(parsed.participantRatings && Object.keys(parsed.participantRatings).length ? { participantRatings: parsed.participantRatings } : {}),
+      };
       const old = s.feedback.find(f => f.eventId === id && f.userId === userId);
       if (old) Object.assign(old, data);
       else s.feedback.push({ ...data, id: randomUUID(), userId, eventId: id, createdAt: now.toISOString() });
@@ -207,29 +258,60 @@ export class PublicHangoutsService {
   }
   suspend(actor: string, userId: string, suspended: boolean) {
     return this.run((s, now) => {
-      assertPublic(s.profiles[userId], "Public profile not found.", 404);
-      s.profiles[userId].suspended = suspended;
+      const profile = s.profiles[userId];
+      assertPublic(profile, "Public profile not found.", 404);
+      profile.suspended = suspended;
       s.suspensions = s.suspensions.filter(id => id !== userId);
       if (suspended) {
         s.suspensions.push(userId);
         withdrawMember(s, userId, now, this.newOffersAllowed);
+      } else if (memberHearts(profile) === 0) {
+        applyHeartChange(s, profile, 1, "restored", actor, now, this.newOffersAllowed, { note: "Restored by admin" });
       }
       recordAudit(s, actor, suspended ? "member_suspended" : "member_restored", userId, now);
       return { success: true };
+    });
+  }
+  adjustHearts(actor: string, userId: string, input: { delta: -1 | 1; note?: string }) {
+    return this.run((s, now) => {
+      const profile = s.profiles[userId];
+      assertPublic(profile, "Public profile not found.", 404);
+      const entry = applyHeartChange(s, profile, input.delta, "admin_adjustment", actor, now, this.newOffersAllowed, { note: input.note });
+      return { success: true, hearts: entry.heartsAfter, suspended: profile.suspended };
     });
   }
   attendance(actor: string, id: string, attendance: "attended" | "no_show" | "unknown") {
     return this.run((s, now) => {
       const o = s.offers[id];
       assertPublic(o?.status === "accepted" && s.events[o.eventId].status === "completed", "Attendance can only be recorded for an accepted seat after the event.");
-      o.attendance = attendance; recordAudit(s, actor, `attendance_${attendance}`, id, now); return { success: true };
+      o.attendance = attendance;
+      const profile = s.profiles[o.userId];
+      if (profile) {
+        if (attendance === "no_show" && !o.noShowHeartDeducted) {
+          o.noShowHeartDeducted = true;
+          applyHeartChange(s, profile, -1, "no_show", actor, now, this.newOffersAllowed, { eventId: o.eventId, note: "Did not attend an accepted hangout" });
+        } else if (attendance !== "no_show" && o.noShowHeartDeducted) {
+          o.noShowHeartDeducted = false;
+          applyHeartChange(s, profile, 1, "restored", actor, now, this.newOffersAllowed, { eventId: o.eventId, note: "Attendance updated from no-show" });
+        }
+      }
+      recordAudit(s, actor, `attendance_${attendance}`, id, now);
+      return { success: true };
     });
   }
-  review(actor: string, id: string, note: string) {
+  review(actor: string, id: string, note: string, deductHeart = false) {
     return this.run((s, now) => {
       const report = s.reports.find(r => r.id === id);
       assertPublic(report, "Report not found.", 404);
       report.status = "reviewed"; report.adminNote = note;
+      if (deductHeart && report.reportedUserId && !report.heartDeducted) {
+        const reported = s.profiles[report.reportedUserId];
+        assertPublic(reported, "Reported member profile not found.", 404);
+        report.heartDeducted = true;
+        applyHeartChange(s, reported, -1, "complaint_verified", actor, now, this.newOffersAllowed, {
+          reportId: report.id, eventId: report.eventId, note,
+        });
+      }
       recordAudit(s, actor, "report_reviewed", id, now); return { success: true };
     });
   }

@@ -1,11 +1,11 @@
-import React from "react";
+import React, { useState } from "react";
 import { Text, TextInput, View } from "react-native";
 import type { ThemeColors } from "@/constants/colors";
 import type { MemberDashboard, PublicCatalog, PublicProfile } from "@/lib/public-hangouts-api";
 import { HangoutButton, PreferenceChoice, SmallButton } from "./PublicHangoutControls";
 import type { PublicHangoutStyles } from "./styles";
 
-type EditableProfile = Omit<PublicProfile, "userId" | "suspended" | "updatedAt">;
+type EditableProfile = Omit<PublicProfile, "userId" | "suspended" | "updatedAt" | "hearts">;
 type RankedField = "categories" | "regions" | "timeSlots";
 type Option = { id: string; label: string; detail?: string };
 
@@ -155,6 +155,7 @@ export default function PublicHangoutsProfile({
   onLeave,
   onUnblock,
 }: Props) {
+  const [showOptional, setShowOptional] = useState(false);
   const set = (field: keyof EditableProfile, value: EditableProfile[keyof EditableProfile]) => {
     onChange(field, value);
   };
@@ -249,6 +250,149 @@ export default function PublicHangoutsProfile({
             />
           ))}
         </View>
+      </View>
+
+      <View style={styles.preferenceSection}>
+        <HangoutButton
+          label={showOptional ? "Hide optional compatibility preferences" : "Optional compatibility preferences"}
+          onPress={() => setShowOptional(current => !current)}
+          colors={colors}
+          secondary
+        />
+        {showOptional ? (
+          <View style={styles.field}>
+            <Text style={styles.muted}>All fields below are optional. Filling them in helps us match more compatible groups.</Text>
+            <View style={styles.field}>
+              <Text style={styles.label}>Gender</Text>
+              <View style={styles.chips}>
+                {(["male", "female", "non_binary", "prefer_not_to_say"] as const).map(value => (
+                  <PreferenceChoice
+                    key={value}
+                    role="radio"
+                    label={pretty(value.replace(/_/g, " "))}
+                    selected={profile.gender === value}
+                    onPress={() => set("gender", profile.gender === value ? undefined : value)}
+                    styles={styles}
+                  />
+                ))}
+              </View>
+            </View>
+            <View style={styles.field}>
+              <Text style={styles.label}>Group gender preference</Text>
+              <View style={styles.chips}>
+                {([
+                  ["any", "Any mix"],
+                  ["balanced", "Balanced mix"],
+                  ["same_gender", "Same gender"],
+                ] as const).map(([value, label]) => (
+                  <PreferenceChoice
+                    key={value}
+                    role="radio"
+                    label={label}
+                    selected={profile.genderPreference === value}
+                    onPress={() => set("genderPreference", profile.genderPreference === value ? undefined : value)}
+                    styles={styles}
+                  />
+                ))}
+              </View>
+            </View>
+            <ProfileInput
+              label="Industry (optional)"
+              value={profile.industry || ""}
+              onChange={value => set("industry", value)}
+              placeholder="e.g. Tech, Healthcare, Arts"
+              styles={styles}
+            />
+            <View style={styles.field}>
+              <Text style={styles.label}>Relationship status</Text>
+              <View style={styles.chips}>
+                {(["single", "partnered", "married", "prefer_not_to_say"] as const).map(value => (
+                  <PreferenceChoice
+                    key={value}
+                    role="radio"
+                    label={pretty(value.replace(/_/g, " "))}
+                    selected={profile.relationshipStatus === value}
+                    onPress={() => set("relationshipStatus", profile.relationshipStatus === value ? undefined : value)}
+                    styles={styles}
+                  />
+                ))}
+              </View>
+            </View>
+            <View style={styles.field}>
+              <Text style={styles.label}>Activity level</Text>
+              <View style={styles.chips}>
+                {(["low", "moderate", "high"] as const).map(value => (
+                  <PreferenceChoice
+                    key={value}
+                    role="radio"
+                    label={pretty(value)}
+                    selected={profile.activityLevel === value}
+                    onPress={() => set("activityLevel", profile.activityLevel === value ? undefined : value)}
+                    styles={styles}
+                  />
+                ))}
+              </View>
+            </View>
+            <View style={styles.field}>
+              <Text style={styles.label}>Education level</Text>
+              <View style={styles.chips}>
+                {([
+                  ["high_school", "High school"],
+                  ["college", "College"],
+                  ["bachelors", "Bachelor's"],
+                  ["graduate", "Graduate"],
+                  ["other", "Other"],
+                ] as const).map(([value, label]) => (
+                  <PreferenceChoice
+                    key={value}
+                    role="radio"
+                    label={label}
+                    selected={profile.educationLevel === value}
+                    onPress={() => set("educationLevel", profile.educationLevel === value ? undefined : value)}
+                    styles={styles}
+                  />
+                ))}
+              </View>
+            </View>
+            <View style={styles.field}>
+              <Text style={styles.label}>Alcohol</Text>
+              <View style={styles.chips}>
+                {(["never", "socially", "often", "prefer_not_to_say"] as const).map(value => (
+                  <PreferenceChoice
+                    key={value}
+                    role="radio"
+                    label={pretty(value.replace(/_/g, " "))}
+                    selected={profile.alcohol === value}
+                    onPress={() => set("alcohol", profile.alcohol === value ? undefined : value)}
+                    styles={styles}
+                  />
+                ))}
+              </View>
+            </View>
+            <View style={styles.field}>
+              <Text style={styles.label}>Smoking</Text>
+              <View style={styles.chips}>
+                {(["none", "occasional", "regular", "prefer_not_to_say"] as const).map(value => (
+                  <PreferenceChoice
+                    key={value}
+                    role="radio"
+                    label={pretty(value.replace(/_/g, " "))}
+                    selected={profile.smoking === value}
+                    onPress={() => set("smoking", profile.smoking === value ? undefined : value)}
+                    styles={styles}
+                  />
+                ))}
+              </View>
+            </View>
+            <ProfileInput
+              label="Personality type (optional)"
+              value={profile.personalityType || ""}
+              onChange={value => set("personalityType", value)}
+              placeholder="e.g. INTJ, ENFP"
+              styles={styles}
+            />
+          </View>
+        ) : null}
       </View>
 
       <RankedPreferences

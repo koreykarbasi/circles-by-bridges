@@ -85,6 +85,62 @@ function profileForm(profile) {
         ${["quiet", "balanced", "outgoing"].map(value => `<option value="${value}" ${current.socialStyle === value ? "selected" : ""}>${pretty(value)}</option>`).join("")}
       </select>
     </div>
+    <details class="notice" style="margin:14px 0">
+      <summary><strong>Optional compatibility preferences</strong> (helps us build even better groups)</summary>
+      <div class="grid" style="margin-top:10px">
+        <div class="field">
+          <label for="gender">Gender</label>
+          <select id="gender" name="gender">
+            <option value="">Not specified</option>
+            ${[["male", "Male"], ["female", "Female"], ["non_binary", "Non-binary"], ["prefer_not_to_say", "Prefer not to say"]].map(([v, l]) => `<option value="${v}" ${current.gender === v ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label for="genderPreference">Group gender preference</label>
+          <select id="genderPreference" name="genderPreference">
+            <option value="">No preference</option>
+            ${[["any", "Any mix"], ["balanced", "Balanced mix (40–60%)"], ["same_gender", "Same gender only"]].map(([v, l]) => `<option value="${v}" ${current.genderPreference === v ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
+        </div>
+        ${formField("Industry (optional)", "industry", current.industry || "", "text", 'placeholder="e.g. Tech, Healthcare, Arts"')}
+        <div class="field">
+          <label for="relationshipStatus">Relationship status</label>
+          <select id="relationshipStatus" name="relationshipStatus">
+            <option value="">Not specified</option>
+            ${[["single", "Single"], ["partnered", "Partnered"], ["married", "Married"], ["prefer_not_to_say", "Prefer not to say"]].map(([v, l]) => `<option value="${v}" ${current.relationshipStatus === v ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label for="activityLevel">Activity level</label>
+          <select id="activityLevel" name="activityLevel">
+            <option value="">Not specified</option>
+            ${[["low", "Low"], ["moderate", "Moderate"], ["high", "High"]].map(([v, l]) => `<option value="${v}" ${current.activityLevel === v ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label for="educationLevel">Education level</label>
+          <select id="educationLevel" name="educationLevel">
+            <option value="">Not specified</option>
+            ${[["high_school", "High school"], ["college", "College"], ["bachelors", "Bachelor's"], ["graduate", "Graduate"], ["other", "Other"]].map(([v, l]) => `<option value="${v}" ${current.educationLevel === v ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label for="alcohol">Alcohol</label>
+          <select id="alcohol" name="alcohol">
+            <option value="">Not specified</option>
+            ${[["never", "Never"], ["socially", "Socially"], ["often", "Often"], ["prefer_not_to_say", "Prefer not to say"]].map(([v, l]) => `<option value="${v}" ${current.alcohol === v ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label for="smoking">Smoking</label>
+          <select id="smoking" name="smoking">
+            <option value="">Not specified</option>
+            ${[["none", "None"], ["occasional", "Occasional"], ["regular", "Regular"], ["prefer_not_to_say", "Prefer not to say"]].map(([v, l]) => `<option value="${v}" ${current.smoking === v ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
+        </div>
+        ${formField("Personality type (optional)", "personalityType", current.personalityType || "", "text", 'placeholder="e.g. INTJ, ENFP"')}
+      </div>
+    </details>
     ${rankedPreference(
       "Activity categories",
       "categories",
@@ -148,11 +204,28 @@ function offerCard(offer) {
         </div>`;
   const feedback = offer.canFeedback
     ? `<details class="section">
-        <summary>Share event feedback</summary>
+        <summary>${offer.submittedFeedback ? "Update event feedback" : "Share event feedback"}</summary>
         <form data-feedback="${escapeHtml(offer.eventId)}">
-          <label class="choice"><input type="checkbox" name="enjoyed"> I enjoyed this</label>
-          <label class="choice"><input type="checkbox" name="attendAgain"> I would attend again</label>
-          <div class="field"><label>Anything you want us to know?</label><textarea name="comment"></textarea></div>
+          <div class="field">
+            <label for="ev-rating-${escapeHtml(offer.eventId)}">Did you enjoy the event? (1–3 stars)</label>
+            <select id="ev-rating-${escapeHtml(offer.eventId)}" name="eventRating" required>
+              <option value="3" ${(offer.submittedFeedback?.eventRating ?? 3) === 3 ? "selected" : ""}>3 stars — Loved it</option>
+              <option value="2" ${offer.submittedFeedback?.eventRating === 2 ? "selected" : ""}>2 stars — Good, could be better</option>
+              <option value="1" ${offer.submittedFeedback?.eventRating === 1 ? "selected" : ""}>1 star — Not great</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="vn-rating-${escapeHtml(offer.eventId)}">How was the venue? (1–3 stars)</label>
+            <select id="vn-rating-${escapeHtml(offer.eventId)}" name="venueRating">
+              <option value="">Skip venue rating</option>
+              <option value="3" ${offer.submittedFeedback?.venueRating === 3 ? "selected" : ""}>3 stars — Great venue</option>
+              <option value="2" ${offer.submittedFeedback?.venueRating === 2 ? "selected" : ""}>2 stars — Okay venue</option>
+              <option value="1" ${offer.submittedFeedback?.venueRating === 1 ? "selected" : ""}>1 star — Avoid next time</option>
+            </select>
+          </div>
+          <label class="choice"><input type="checkbox" name="attendAgain" ${offer.submittedFeedback?.attendAgain !== false ? "checked" : ""}> I would attend another Bridges hangout</label>
+          <div class="field"><label>Feedback to make it better</label><textarea name="comment">${escapeHtml(offer.submittedFeedback?.comment || "")}</textarea></div>
+          <div class="field"><label>If anything went wrong, tell us privately (optional)</label><textarea name="badIncident">${escapeHtml(offer.submittedFeedback?.badIncident || "")}</textarea></div>
           <button class="btn">Send feedback</button>
         </form>
       </details>`
@@ -169,16 +242,24 @@ function offerCard(offer) {
       </details>`
     : "";
 
+  const spotsBadge = offer.status === "pending" && typeof offer.spotsRemaining === "number"
+    ? `<span class="badge">${offer.spotsRemaining === 1 ? "Only 1 spot left" : `${offer.spotsRemaining} spots left`}</span>`
+    : "";
+  const waitlistNotice = offer.status === "waitlisted"
+    ? `<div class="notice">This event is currently full${offer.waitlistPosition ? ` — you are #${offer.waitlistPosition} on the waitlist` : " — you are on the waitlist"}. If a spot opens, you will be notified first.</div>`
+    : "";
+
   return `<article class="card">
     <div class="inline">
       <span class="badge ${offer.status === "accepted" ? "green" : ""}">${escapeHtml(offer.status)}</span>
+      ${spotsBadge}
       ${offer.status === "accepted" && event.status === "offering" ? '<span class="badge">Tentative · awaiting 5</span>' : ""}
     </div>
     <h3>${escapeHtml(event.activityName || event.title)}</h3>
     <p>${escapeHtml(dateLine)} · ${escapeHtml(event.ageRange)} · up to ${event.capacity || 8} people</p>
     <p>${escapeHtml(event.city || "Toronto")} · expected spend ${formatMoney(event.expectedSpend)} · ${escapeHtml(event.language || "")}</p>
     ${offer.deadline ? `<p class="meta">Reply by ${formatDate(offer.deadline)}</p>` : ""}
-    ${actionButtons}${eventDetails}${feedback}${safety}
+    ${waitlistNotice}${actionButtons}${eventDetails}${feedback}${safety}
   </article>`;
 }
 
@@ -226,9 +307,14 @@ export function renderMember() {
     ? content
     : `<div class="bar"><h2>${escapeHtml(heading)}</h2>${state.tab === "Offers" ? `<span class="meta">${offers.length} invitation${offers.length === 1 ? "" : "s"}</span>` : ""}</div>${content}`;
 
+  const hearts = dashboard.hearts ?? 3;
+  const heartBanner = dashboard.profile
+    ? `<div class="notice"><strong>Your Hearts: ${hearts} / 3</strong> — ${escapeHtml(state.catalog?.heartsPolicy || "Show up to keep your hearts and get priority for offers. Losing all 3 hearts pauses access.")}</div>`
+    : "";
+
   return shell(
     "Meet around something you enjoy.",
-    `<div class="notice">${escapeHtml(state.catalog?.pricing || "Free pilot — pay your own disclosed venue costs.")} No event voting. Groups are 5–8 adults matched around age compatibility and shared preferences.</div>${body}`,
+    `<div class="notice">${escapeHtml(state.catalog?.pricing || "Free pilot — pay your own disclosed venue costs.")} No event voting. Groups are 5–8 adults matched around age compatibility and shared preferences.</div>${heartBanner}${body}`,
   );
 }
 
@@ -256,6 +342,15 @@ export function serializeProfile(form, status = state.dashboard?.profile?.status
     emailOptIn: data.has("emailOptIn"),
     guidelinesAccepted: data.has("guidelinesAccepted"),
     status,
+    gender: String(data.get("gender") || "") || undefined,
+    genderPreference: String(data.get("genderPreference") || "") || undefined,
+    industry: String(data.get("industry") || "").trim() || undefined,
+    relationshipStatus: String(data.get("relationshipStatus") || "") || undefined,
+    activityLevel: String(data.get("activityLevel") || "") || undefined,
+    educationLevel: String(data.get("educationLevel") || "") || undefined,
+    alcohol: String(data.get("alcohol") || "") || undefined,
+    smoking: String(data.get("smoking") || "") || undefined,
+    personalityType: String(data.get("personalityType") || "").trim() || undefined,
   };
 }
 
@@ -440,10 +535,16 @@ export async function handleMemberSubmit(form, data, notify) {
     return true;
   }
   if (form.dataset.feedback) {
+    const eventRating = Number(data.get("eventRating") || 3);
+    const venueRatingRaw = data.get("venueRating");
+    const badIncident = String(data.get("badIncident") || "").trim();
     await api(`/events/${form.dataset.feedback}/feedback`, "POST", {
-      enjoyed: data.has("enjoyed"),
+      eventRating,
+      ...(venueRatingRaw ? { venueRating: Number(venueRatingRaw) } : {}),
+      enjoyed: eventRating >= 2,
       attendAgain: data.has("attendAgain"),
-      comment: data.get("comment"),
+      comment: String(data.get("comment") || ""),
+      ...(badIncident ? { badIncident } : {}),
     });
     await refreshDashboard();
     notify("Feedback received.");

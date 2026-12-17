@@ -39,11 +39,11 @@ There is no Bridges booking fee for the pilot. Payment belongs to a later versio
 
 **How to apply:** Build free acceptance now, without a checkout or a payment-provider connection.
 
-Hearts are deferred to a later version.
+Hearts are now part of MVP2: members start with 3 hearts, lose 1 on admin-marked no-shows and on admin-confirmed safety report reviews, are auto-suspended at 0 hearts (with admin restore granting 1 heart), and receive matching priority for holding more hearts.
 
-**Why:** The user explicitly chose “Keep hearts for later” when asked whether the first MVP should include them.
+**Why:** The user explicitly requested implementing MVP2 including the heart system, and chose admin-reviewed complaint deductions while keeping the pilot free (no Stripe payments yet) and keeping event voting out.
 
-**How to apply:** Do not add heart balances, penalties, or heart-loss messaging to the free MVP.
+**How to apply:** Preserve the 3-heart lifecycle, optional compatibility preferences, 1–3 star event/venue/participant feedback, and free pilot boundary unless the user authorizes paid ticketing later.
 
 The owner wants to test Public Hangouts inside the next App Store app version, visible only to their own account—not merely through the design canvas.
 

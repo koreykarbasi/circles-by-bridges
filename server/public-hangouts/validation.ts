@@ -3,6 +3,14 @@ import { ACTIVITIES, CATEGORIES, REGIONS, TIME_SLOTS, publicCatalog } from "../.
 import { ageOn, isDate } from "./time";
 
 const text = z.string().trim().min(1).max(120);
+const optionalText = (max = 80) => z.preprocess(
+  v => (typeof v === "string" && v.trim() === "" ? undefined : v),
+  z.string().trim().max(max).optional(),
+);
+const optionalEnum = <T extends readonly [string, ...string[]]>(values: T) => z.preprocess(
+  v => (v === "" || v === null ? undefined : v),
+  z.enum(values).optional(),
+);
 const list = (allowed: readonly string[], max = 30) => z.array(z.string().refine(v => allowed.includes(v), "Unknown option"))
   .max(max).refine(v => new Set(v).size === v.length, "Remove duplicate choices");
 const customList = z.array(text).max(20).refine(v => new Set(v).size === v.length, "Remove duplicate choices");
@@ -21,6 +29,15 @@ export const profileSchema = z.object({
   emailOptIn: z.literal(true, { errorMap: () => ({ message: "Event email consent is required for morning-of details." }) }),
   guidelinesAccepted: z.literal(true, { errorMap: () => ({ message: "Please accept the community guidelines." }) }),
   status: z.enum(["active", "paused", "left"]),
+  gender: optionalEnum(["male", "female", "non_binary", "prefer_not_to_say"] as const),
+  genderPreference: optionalEnum(["any", "balanced", "same_gender"] as const),
+  industry: optionalText(80),
+  relationshipStatus: optionalEnum(["single", "partnered", "married", "prefer_not_to_say"] as const),
+  activityLevel: optionalEnum(["low", "moderate", "high"] as const),
+  educationLevel: optionalEnum(["high_school", "college", "bachelors", "graduate", "other"] as const),
+  alcohol: optionalEnum(["never", "socially", "often", "prefer_not_to_say"] as const),
+  smoking: optionalEnum(["none", "occasional", "regular", "prefer_not_to_say"] as const),
+  personalityType: optionalText(20),
 });
 export function validateProfile(input: unknown, now: Date) {
   const profile = profileSchema.parse(input);
@@ -34,6 +51,20 @@ export const venueSchema = z.object({
   capacity: z.number().int().min(5).max(8), expectedSpend: z.number().finite().min(0).max(1000),
   dietarySupport: list(publicCatalog.dietaryOptions), accessibilitySupport: list(publicCatalog.accessibilityOptions),
   contact: z.string().trim().max(250), callNotes: z.string().trim().max(3000), active: z.boolean(),
+  mapsRating: z.preprocess(v => (v === "" || v === null ? undefined : v), z.number().finite().min(1).max(5).optional()),
+  mapsReviewCount: z.preprocess(v => (v === "" || v === null ? undefined : v), z.number().int().min(0).max(100000).optional()),
+});
+const starRating = z.union([z.literal(1), z.literal(2), z.literal(3)]);
+export const feedbackSchema = z.object({
+  enjoyed: z.boolean().optional(),
+  attendAgain: z.boolean(),
+  comment: z.string().trim().max(2000).default(""),
+  eventRating: starRating.optional(),
+  venueRating: starRating.optional(),
+  badIncident: z.string().trim().max(2000).optional(),
+  participantRatings: z.record(z.string().uuid(), starRating).optional(),
+}).refine(v => v.enjoyed !== undefined || v.eventRating !== undefined, {
+  message: "Provide an event rating (1–3 stars) or enjoyment response.",
 });
 export const proposalOptionsSchema = z.object({
   days: z.number().int().min(3).max(14).default(14),

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { PublicEvent, PublicHangoutsState, PublicOffer, PublicProfile, Delivery } from "../../shared/public-hangouts";
-import { eligibleForEvent } from "./matching";
+import { MAX_HEARTS, type PublicEvent, type PublicHangoutsState, type PublicOffer, type PublicProfile, type Delivery, type HeartEvent } from "../../shared/public-hangouts";
+import { eligibleForEvent, memberHearts } from "./matching";
 
 export const eventOffers = (s: PublicHangoutsState, id: string) => Object.values(s.offers).filter(o => o.eventId === id);
 export const acceptedOffers = (s: PublicHangoutsState, id: string) => eventOffers(s, id).filter(o => o.status === "accepted");
@@ -90,6 +90,42 @@ export function withdrawMember(s: PublicHangoutsState, userId: string, now: Date
   }
   reconcile(s, now, allowNewOffers);
 }
+export function applyHeartChange(
+  s: PublicHangoutsState,
+  profile: PublicProfile,
+  delta: number,
+  reason: HeartEvent["reason"],
+  actorId: string,
+  now: Date,
+  allowNewOffers = true,
+  meta: { note?: string; eventId?: string; reportId?: string } = {},
+): HeartEvent {
+  s.heartEvents ||= [];
+  const before = memberHearts(profile);
+  const after = Math.max(0, Math.min(MAX_HEARTS, before + delta));
+  profile.hearts = after;
+  const entry: HeartEvent = {
+    id: randomUUID(),
+    userId: profile.userId,
+    delta: after - before,
+    heartsAfter: after,
+    reason,
+    actorId,
+    at: now.toISOString(),
+    ...(meta.note ? { note: meta.note } : {}),
+    ...(meta.eventId ? { eventId: meta.eventId } : {}),
+    ...(meta.reportId ? { reportId: meta.reportId } : {}),
+  };
+  s.heartEvents.push(entry);
+  recordAudit(s, actorId, `hearts_${reason}_${after}`, profile.userId, now);
+  if (after === 0 && !profile.suspended) {
+    profile.suspended = true;
+    if (!s.suspensions.includes(profile.userId)) s.suspensions.push(profile.userId);
+    withdrawMember(s, profile.userId, now, allowNewOffers);
+    recordAudit(s, actorId, "member_auto_suspended_no_hearts", profile.userId, now);
+  }
+  return entry;
+}
 export function erasePublicMember(s: PublicHangoutsState, userId: string, now: Date, allowNewOffers = true, forgetModeration = false) {
   withdrawMember(s, userId, now, allowNewOffers);
   delete s.profiles[userId];
@@ -99,6 +135,7 @@ export function erasePublicMember(s: PublicHangoutsState, userId: string, now: D
   s.blocks = s.blocks.filter(b => b.userId !== userId && b.blockedUserId !== userId);
   s.deliveries = s.deliveries.filter(d => d.userId !== userId);
   s.audit = s.audit.filter(a => a.actorId !== userId && a.entityId !== userId);
+  s.heartEvents = (s.heartEvents || []).filter(h => h.userId !== userId);
   if (forgetModeration) s.suspensions = s.suspensions.filter(id => id !== userId);
   for (const event of Object.values(s.events)) {
     event.candidateIds = event.candidateIds.filter(id => id !== userId);

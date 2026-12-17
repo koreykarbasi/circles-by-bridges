@@ -56,6 +56,7 @@ var init_schema = __esm({
       birthday: text("birthday"),
       lastContacted: text("last_contacted"),
       emptyLastContactPromptDueAt: timestamp("empty_last_contact_prompt_due_at"),
+      notificationsCooldownUntil: timestamp("notifications_cooldown_until"),
       lastHangout: text("last_hangout"),
       labels: text("labels").array().notNull().default(sql`'{}'::text[]`),
       notes: text("notes"),
@@ -79,13 +80,9 @@ var init_schema = __esm({
       finalizedOptionId: varchar("finalized_option_id"),
       finalizedTimeOptionId: varchar("finalized_time_option_id"),
       inviteeNames: text("invitee_names").array().notNull().default(sql`'{}'::text[]`),
-      // Map of lowercase-trimmed invitee name -> unguessable per-invitee voting
-      // token. Generated at creation time. A personalized voting link
-      // (/vote/:shareCode?token=...) is the only way to cast a ballot under a
-      // given invitee's name — this prevents impersonation/spoofing on the
-      // public voting link, which by itself only proves possession of the
-      // shareCode, not identity.
+      // Retained for existing records; personal voting links are no longer used.
       voterTokens: jsonb("voter_tokens").notNull().default({}),
+      voteLimit: integer("vote_limit"),
       surveyMode: text("survey_mode").notNull().default("standard"),
       fixedActivity: text("fixed_activity"),
       deadline: text("deadline"),
@@ -185,7 +182,7 @@ var init_db = __esm({
 });
 
 // server/index.ts
-import express from "express";
+import express2 from "express";
 
 // server/routes.ts
 import { createServer } from "node:http";
@@ -194,6 +191,95 @@ import { createServer } from "node:http";
 init_db();
 init_schema();
 import { eq, and, asc, sql as drizzleSql } from "drizzle-orm";
+
+// shared/circles.ts
+var CIRCLE_LEVELS = [1, 2, 3, 4];
+var CIRCLE_LIMITS = { 1: 5, 2: 10, 3: 35, 4: 100 };
+function isCircleLevel(value) {
+  return CIRCLE_LEVELS.some((level) => level === value);
+}
+function visibleContactsForClient(contacts2, clientVersion) {
+  return clientVersion === "2" ? contacts2 : contacts2.filter((contact) => contact.circleLevel !== 4);
+}
+
+// shared/circle-moves.ts
+var CircleMoveValidationError = class extends Error {
+};
+function increasesOverCapacity(level, before, after) {
+  return after > CIRCLE_LIMITS[level] && after > before;
+}
+function projectCircleMoves(contacts2, moves) {
+  const contactIds = new Set(contacts2.map((contact) => contact.id));
+  const destinations = /* @__PURE__ */ new Map();
+  for (const move of moves) {
+    if (!contactIds.has(move.contactId)) throw new CircleMoveValidationError("A contact is no longer available. Refresh and try again.");
+    if (!isCircleLevel(move.circleLevel)) throw new CircleMoveValidationError("Choose a valid destination circle.");
+    if (destinations.has(move.contactId)) throw new CircleMoveValidationError("Each contact may have only one destination.");
+    destinations.set(move.contactId, move.circleLevel);
+  }
+  const counts = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  const beforeCounts = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  const assignments = contacts2.map((contact) => {
+    if (!isCircleLevel(contact.circleLevel)) throw new CircleMoveValidationError("A contact has an invalid circle.");
+    beforeCounts[contact.circleLevel]++;
+    const circleLevel = destinations.get(contact.id) ?? contact.circleLevel;
+    if (!isCircleLevel(circleLevel)) throw new CircleMoveValidationError("A contact has an invalid circle.");
+    counts[circleLevel]++;
+    return { id: contact.id, circleLevel };
+  });
+  return {
+    counts,
+    assignments,
+    overfullCircles: CIRCLE_LEVELS.filter((level) => counts[level] > CIRCLE_LIMITS[level]),
+    blockingCircles: CIRCLE_LEVELS.filter((level) => increasesOverCapacity(level, beforeCounts[level], counts[level]))
+  };
+}
+function validateCircleMoves(contacts2, moves) {
+  const projection = projectCircleMoves(contacts2, moves);
+  if (projection.blockingCircles.length) throw new CircleMoveValidationError("Move another contact out of each full circle before saving.");
+  return projection;
+}
+
+// shared/checkin-policy.ts
+function randomInclusive(min, max, random = Math.random) {
+  return Math.floor(random() * (max - min + 1)) + min;
+}
+function emptyContactPromptDueAt(circleLevel, now = /* @__PURE__ */ new Date(), random = Math.random) {
+  const result = new Date(now);
+  const days = circleLevel === 4 ? 320 : circleLevel === 3 ? randomInclusive(14, 30, random) : 7;
+  result.setDate(result.getDate() + days);
+  return result;
+}
+function normalizeLastContacted(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+function initialLastContacted(circleLevel, suppliedValue, now = /* @__PURE__ */ new Date(), random = Math.random) {
+  const supplied = normalizeLastContacted(suppliedValue);
+  if (supplied) return supplied;
+  const ranges = {
+    1: [1, 7],
+    2: [1, 14],
+    3: [14, 35],
+    4: [60, 120]
+  };
+  const [min, max] = ranges[circleLevel];
+  const result = new Date(now);
+  result.setDate(result.getDate() - randomInclusive(min, max, random));
+  return result.toISOString();
+}
+function promptDueAfterContactUpdate(params) {
+  if (params.nextLastContacted) return null;
+  if (params.previousLastContacted || params.previousCircleLevel !== params.nextCircleLevel) {
+    return emptyContactPromptDueAt(
+      params.nextCircleLevel,
+      params.now,
+      params.random
+    );
+  }
+  return params.previousDueAt;
+}
+
+// server/storage.ts
 var DatabaseStorage = class {
   async getUser(id) {
     const [user] = await db.select().from(users).where(eq(users.id, id));
@@ -240,12 +326,54 @@ var DatabaseStorage = class {
     return contact;
   }
   async createContact(data) {
-    const [contact] = await db.insert(contacts).values(data).returning();
-    return contact;
+    return db.transaction(async (tx) => {
+      if (data.userId) {
+        await tx.execute(drizzleSql`SELECT pg_advisory_xact_lock(hashtext(${data.userId}), 245001)`);
+        const existing = await tx.select().from(contacts).where(eq(contacts.userId, data.userId));
+        if (!isCircleLevel(data.circleLevel)) throw new CircleMoveValidationError("Choose a valid circle.");
+        const beforeCount = existing.filter((c) => c.circleLevel === data.circleLevel).length;
+        if (increasesOverCapacity(data.circleLevel, beforeCount, beforeCount + 1)) {
+          throw new CircleMoveValidationError("This circle is full. Move a contact to another circle first.");
+        }
+      }
+      const [contact] = await tx.insert(contacts).values(data).returning();
+      return contact;
+    });
   }
   async updateContact(id, data) {
-    const [contact] = await db.update(contacts).set(data).where(eq(contacts.id, id)).returning();
-    return contact;
+    const before = await this.getContact(id);
+    if (!before) return void 0;
+    return db.transaction(async (tx) => {
+      if (before.userId) {
+        await tx.execute(drizzleSql`SELECT pg_advisory_xact_lock(hashtext(${before.userId}), 245001)`);
+        const existing = await tx.select().from(contacts).where(eq(contacts.userId, before.userId));
+        const current = existing.find((c) => c.id === id);
+        if (!current) return void 0;
+        if (data.circleLevel !== void 0 && data.circleLevel !== current.circleLevel) {
+          if (!isCircleLevel(data.circleLevel)) throw new CircleMoveValidationError("Choose a valid circle.");
+          validateCircleMoves(existing, [{ contactId: id, circleLevel: data.circleLevel }]);
+        }
+      }
+      const [contact] = await tx.update(contacts).set(data).where(eq(contacts.id, id)).returning();
+      return contact;
+    });
+  }
+  async moveContacts(userId, moves) {
+    return db.transaction(async (tx) => {
+      await tx.execute(drizzleSql`SELECT pg_advisory_xact_lock(hashtext(${userId}), 245001)`);
+      const existing = await tx.select().from(contacts).where(eq(contacts.userId, userId));
+      validateCircleMoves(existing, moves);
+      for (const move of moves) {
+        const contact = existing.find((c) => c.id === move.contactId);
+        if (contact.circleLevel === move.circleLevel) continue;
+        await tx.update(contacts).set({
+          circleLevel: move.circleLevel,
+          sortOrder: null,
+          emptyLastContactPromptDueAt: contact.lastContacted ? null : emptyContactPromptDueAt(move.circleLevel)
+        }).where(and(eq(contacts.id, move.contactId), eq(contacts.userId, userId)));
+      }
+      return tx.select().from(contacts).where(eq(contacts.userId, userId)).orderBy(asc(contacts.circleLevel), asc(contacts.sortOrder), asc(contacts.createdAt));
+    });
   }
   async deleteContact(id) {
     const result = await db.delete(contacts).where(eq(contacts.id, id)).returning();
@@ -330,32 +458,18 @@ var DatabaseStorage = class {
       return tx.insert(hangoutVotes).values(newVotes).returning();
     });
   }
-  async replaceVotesForVoterCapped(planId, voterName, newVotes, guestOpts) {
+  async replaceVotesForVoterCapped(planId, voterName, newVotes, voteLimit) {
     return db.transaction(async (tx) => {
       await tx.execute(drizzleSql`SELECT id FROM hangout_plans WHERE id = ${planId} FOR UPDATE`);
-      if (guestOpts) {
-        const { isGuest, inviteeNames, guestCap } = guestOpts;
+      if (voteLimit !== null) {
         const canonicalVoterKey = voterName.toLowerCase().trim();
         const existingVotes = await tx.select().from(hangoutVotes).where(eq(hangoutVotes.planId, planId));
         const voterAlreadySubmitted = existingVotes.some(
           (v) => v.voterName.toLowerCase().trim() === canonicalVoterKey
         );
-        if (isGuest) {
-          if (!voterAlreadySubmitted) {
-            const existingGuestKeys = new Set(
-              existingVotes.map((v) => v.voterName.toLowerCase().trim()).filter((n) => !inviteeNames.some((inv) => inv.toLowerCase().trim() === n))
-            );
-            if (existingGuestKeys.size >= guestCap) {
-              return { capped: true };
-            }
-          }
-        } else if (inviteeNames.length === 0) {
-          if (!voterAlreadySubmitted) {
-            const totalVoters = new Set(existingVotes.map((v) => v.voterName.toLowerCase().trim())).size;
-            if (totalVoters >= guestCap) {
-              return { capped: true };
-            }
-          }
+        if (!voterAlreadySubmitted) {
+          const totalVoters = new Set(existingVotes.map((v) => v.voterName.toLowerCase().trim())).size;
+          if (totalVoters >= voteLimit) return { capped: true };
         }
       }
       await tx.delete(hangoutVotes).where(
@@ -418,12 +532,1615 @@ var DatabaseStorage = class {
 };
 var storage = new DatabaseStorage();
 
+// server/contact-refresh.ts
+init_db();
+init_schema();
+import { and as and2, eq as eq2, sql as sql2 } from "drizzle-orm";
+import { z } from "zod";
+
+// shared/contact-refresh.ts
+var REFRESH_FIELDS = ["email", "phone", "photoUri", "birthday"];
+var isEmptyContactField = (value) => !value?.trim();
+function fillOnlyEmptyChanges(current, proposed, draft = {}) {
+  const changes = {};
+  for (const field of REFRESH_FIELDS) {
+    if (isEmptyContactField(current[field]) && isEmptyContactField(draft[field]) && typeof proposed[field] === "string" && !isEmptyContactField(proposed[field])) {
+      changes[field] = proposed[field].trim();
+    }
+  }
+  return changes;
+}
+function unchangedRefreshChanges(current, proposed, expected) {
+  const changes = {};
+  for (const field of REFRESH_FIELDS) {
+    const value = proposed[field]?.trim();
+    if (value && (current[field] ?? "") === (expected[field] ?? "") && current[field] !== value) {
+      changes[field] = value;
+    }
+  }
+  return changes;
+}
+
+// server/contact-refresh.ts
+var changesSchema = z.object({
+  email: z.string().trim().min(1).max(320).optional(),
+  phone: z.string().trim().min(1).max(255).optional(),
+  photoUri: z.string().trim().min(1).max(7 * 1024 * 1024).optional(),
+  birthday: z.string().regex(/^(0[1-9]|1[0-2])\/(0[1-9]|[12][0-9]|3[01])$/).optional()
+}).strict();
+var replacementSchema = z.object({
+  changes: changesSchema,
+  expected: z.object({
+    email: z.string().nullable(),
+    phone: z.string().nullable(),
+    photoUri: z.string().nullable(),
+    birthday: z.string().nullable()
+  }).strict()
+}).strict();
+async function fillContactFromPhone(userId, id, proposed, expected) {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql2`SELECT pg_advisory_xact_lock(hashtext(${userId}), 245001)`);
+    const [current] = await tx.select().from(contacts).where(and2(eq2(contacts.id, id), eq2(contacts.userId, userId))).for("update");
+    if (!current) return void 0;
+    const changes = expected ? unchangedRefreshChanges(current, proposed, expected) : fillOnlyEmptyChanges(current, proposed);
+    const appliedFields = Object.keys(changes);
+    if (!appliedFields.length) return { contact: current, appliedFields };
+    const [contact] = await tx.update(contacts).set(changes).where(and2(eq2(contacts.id, id), eq2(contacts.userId, userId))).returning();
+    return { contact, appliedFields };
+  });
+}
+function registerContactRefreshRoutes(app2, requireAuth2) {
+  app2.post("/api/contacts/:id/refresh-from-phone", requireAuth2, async (req, res) => {
+    const replacement = replacementSchema.safeParse(req.body);
+    const parsed = changesSchema.safeParse(replacement.success ? replacement.data.changes : req.body);
+    if (!parsed.success || !Object.keys(parsed.data).length) {
+      return res.status(400).json({ message: "Provide only email, phone, photo, or birthday details." });
+    }
+    try {
+      const result = await fillContactFromPhone(
+        req.session.userId,
+        String(req.params.id),
+        parsed.data,
+        replacement.success ? replacement.data.expected : void 0
+      );
+      if (!result) return res.status(404).json({ message: "Contact not found" });
+      return res.json(result);
+    } catch (error) {
+      console.error("Could not refresh contact details:", error instanceof Error ? error.name : "Unknown error");
+      return res.status(500).json({ message: "Could not save refreshed details. Please try again." });
+    }
+  });
+}
+
+// server/reach-out-reminder.ts
+init_db();
+init_schema();
+import { and as and3, eq as eq3, sql as sql3 } from "drizzle-orm";
+import { z as z2 } from "zod";
+
+// shared/reach-out-reminder.ts
+var REACH_OUT_LABEL = "Reach out";
+function isReminderMonthDay(value) {
+  if (!/^\d{2}\/\d{2}$/.test(value)) return false;
+  const [month, day] = value.split("/").map(Number);
+  const date2 = new Date(2e3, month - 1, day);
+  return date2.getMonth() === month - 1 && date2.getDate() === day;
+}
+
+// server/reach-out-reminder.ts
+var requestSchema = z2.object({ date: z2.string().refine(isReminderMonthDay) }).strict();
+async function addReachOutReminder(userId, id, date2) {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql3`SELECT pg_advisory_xact_lock(hashtext(${userId}), 245001)`);
+    const [current] = await tx.select().from(contacts).where(and3(eq3(contacts.id, id), eq3(contacts.userId, userId))).for("update");
+    if (!current) return void 0;
+    if (current.circleLevel !== 4) return { wrongCircle: true };
+    const reminder = { label: REACH_OUT_LABEL, date: date2 };
+    const previous = Array.isArray(current.customReminders) ? current.customReminders : [];
+    const alreadyAdded = previous.some((item) => item?.label === reminder.label && item?.date === reminder.date);
+    if (alreadyAdded) return { contact: current, reminder };
+    const [contact] = await tx.update(contacts).set({ customReminders: [...previous, reminder] }).where(and3(eq3(contacts.id, id), eq3(contacts.userId, userId))).returning();
+    return { contact, reminder };
+  });
+}
+function registerReachOutReminderRoutes(app2, requireAuth2) {
+  app2.post("/api/contacts/:id/reach-out-reminder", requireAuth2, async (req, res) => {
+    const parsed = requestSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ message: "Choose a valid reminder date." });
+    try {
+      const result = await addReachOutReminder(req.session.userId, String(req.params.id), parsed.data.date);
+      if (!result) return res.status(404).json({ message: "Contact not found" });
+      if ("wrongCircle" in result) return res.status(400).json({ message: "This shortcut is only available for Circle 4 contacts." });
+      return res.json(result);
+    } catch {
+      return res.status(500).json({ message: "Could not save the reminder. Please try again." });
+    }
+  });
+}
+
+// server/public-hangouts/integration.ts
+import { setInterval as setInterval2 } from "node:timers";
+
+// server/public-hangouts/store.ts
+import { Pool as Pool2 } from "pg";
+function emptyPublicState() {
+  return { profiles: {}, venues: {}, events: {}, offers: {}, feedback: [], reports: [], blocks: [], audit: [], deliveries: [], suspensions: [], heartEvents: [] };
+}
+var PgPublicStore = class {
+  constructor(pool2, initializeEmpty = false) {
+    this.pool = pool2;
+    this.initializeEmpty = initializeEmpty;
+  }
+  async transact(operation) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      if (this.initializeEmpty) {
+        await client.query(
+          "INSERT INTO v3_public_state(id,document) VALUES(1,$1::jsonb) ON CONFLICT(id) DO NOTHING",
+          [JSON.stringify(emptyPublicState())]
+        );
+      }
+      const result = await client.query("SELECT document FROM v3_public_state WHERE id = 1 FOR UPDATE");
+      if (!result.rows[0]) throw new Error("Public Hangouts storage has not been initialized.");
+      const state = result.rows[0].document;
+      state.suspensions ||= [];
+      state.heartEvents ||= [];
+      const value = await operation(state);
+      await client.query("UPDATE v3_public_state SET document=$1::jsonb, updated_at=now() WHERE id=1", [JSON.stringify(state)]);
+      await client.query("COMMIT");
+      return value;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+};
+function createPublicPool(sandbox = false) {
+  if (sandbox) {
+    if (process.env.NODE_ENV === "production") throw new Error("The Public Hangouts sandbox cannot run in production.");
+    return new Pool2({
+      host: `${process.cwd()}/.local/v3-postgres/socket`,
+      port: 55439,
+      database: "bridges_v3_sandbox",
+      user: process.env.USER || "runner",
+      max: 3
+    });
+  }
+  const managed = process.env.BRIDGES_V3_USE_MANAGED_DATABASE === "1";
+  if (managed && !process.env.SUPABASE_URL) {
+    throw new Error("Managed Public Hangouts storage requires the existing app to remain on its separate external database.");
+  }
+  const connectionString2 = managed ? process.env.DATABASE_URL : process.env.BRIDGES_V3_DATABASE_URL;
+  if (!connectionString2) throw new Error("An isolated BRIDGES_V3_DATABASE_URL is required to enable Public Hangouts.");
+  const target = new URL(connectionString2);
+  for (const legacy of [process.env.SUPABASE_URL, ...managed ? [] : [process.env.DATABASE_URL]]) {
+    if (!legacy) continue;
+    const other = new URL(legacy);
+    if (other.hostname === target.hostname && other.pathname === target.pathname) {
+      throw new Error("Public Hangouts requires a separately configured database, not the legacy database.");
+    }
+  }
+  return new Pool2({ connectionString: connectionString2, max: 3, connectionTimeoutMillis: 1e4, idleTimeoutMillis: 3e4 });
+}
+
+// server/public-hangouts/service.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+
+// shared/public-hangouts.ts
+var PUBLIC_CITY = "Toronto";
+var PUBLIC_TIMEZONE = "America/Toronto";
+var MIN_GROUP_SIZE = 5;
+var MAX_GROUP_SIZE = 8;
+var MAX_HEARTS = 3;
+var STARTING_HEARTS = 3;
+var REGIONS = ["Downtown", "Midtown", "North York", "Scarborough", "Etobicoke"];
+var CATEGORIES = [
+  { id: "games", name: "Game nights", examples: ["Board games", "Trivia", "Escape rooms"] },
+  { id: "competitions", name: "Casual competitions", examples: ["Bowling", "Mini golf", "Darts"] },
+  { id: "outings", name: "Fun outings", examples: ["Dinner", "Comedy nights", "Museums"] },
+  { id: "skills", name: "Skill building", examples: ["Pottery", "Cooking", "Dance"] },
+  { id: "outdoors", name: "Outdoor activities", examples: ["Park walks", "Hikes", "Casual outdoor sports"] },
+  { id: "volunteering", name: "Volunteering", examples: ["Food banks", "Park cleanups", "Community gardens"] },
+  { id: "wildcard", name: "Wildcard", examples: ["Photo walks", "Local festivals", "Cultural tours"] }
+];
+var ACTIVITIES = [
+  { id: "board-games", name: "Board games", category: "games" },
+  { id: "trivia", name: "Trivia", category: "games" },
+  { id: "escape-room", name: "Escape room", category: "games" },
+  { id: "bowling", name: "Bowling", category: "competitions" },
+  { id: "mini-golf", name: "Mini golf", category: "competitions" },
+  { id: "darts", name: "Darts", category: "competitions" },
+  { id: "coffee", name: "Coffee", category: "outings" },
+  { id: "dinner", name: "Dinner", category: "outings" },
+  { id: "museum", name: "Museum visit", category: "outings" },
+  { id: "pottery", name: "Pottery", category: "skills" },
+  { id: "cooking", name: "Cooking class", category: "skills" },
+  { id: "dance", name: "Dance class", category: "skills" },
+  { id: "walk", name: "Park walk", category: "outdoors" },
+  { id: "hike", name: "Hike", category: "outdoors" },
+  { id: "sports", name: "Casual outdoor sports", category: "outdoors" },
+  { id: "food-bank", name: "Food-bank shift", category: "volunteering" },
+  { id: "cleanup", name: "Park cleanup", category: "volunteering" },
+  { id: "garden", name: "Community garden", category: "volunteering" },
+  { id: "photo-walk", name: "Photo walk", category: "wildcard" },
+  { id: "festival", name: "Local festival", category: "wildcard" },
+  { id: "cultural-tour", name: "Cultural tour", category: "wildcard" }
+];
+var DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+var WINDOWS = [
+  { id: "morning", name: "Morning", startHour: 9, endHour: 12 },
+  { id: "afternoon", name: "Afternoon", startHour: 12, endHour: 17 },
+  { id: "evening", name: "Evening", startHour: 17, endHour: 22 }
+];
+var TIME_SLOTS = DAYS.flatMap((day, weekday2) => WINDOWS.map((w) => ({
+  id: `${weekday2}-${w.id}`,
+  name: `${day} ${w.name.toLowerCase()}`
+})));
+var publicCatalog = {
+  city: PUBLIC_CITY,
+  timezone: PUBLIC_TIMEZONE,
+  regions: REGIONS,
+  categories: CATEGORIES,
+  activities: ACTIVITIES,
+  timeSlots: TIME_SLOTS,
+  windows: WINDOWS,
+  dietaryOptions: ["vegetarian", "vegan", "halal", "gluten-free", "nut-free"],
+  accessibilityOptions: ["step-free", "accessible-washroom", "quiet-space"],
+  genderOptions: ["male", "female", "non_binary", "prefer_not_to_say"],
+  genderPreferenceOptions: ["any", "balanced", "same_gender"],
+  relationshipStatusOptions: ["single", "partnered", "married", "prefer_not_to_say"],
+  activityLevelOptions: ["low", "moderate", "high"],
+  educationLevelOptions: ["high_school", "college", "bachelors", "graduate", "other"],
+  alcoholOptions: ["never", "socially", "often", "prefer_not_to_say"],
+  smokingOptions: ["none", "occasional", "regular", "prefer_not_to_say"],
+  minGroupSize: MIN_GROUP_SIZE,
+  maxGroupSize: MAX_GROUP_SIZE,
+  maxHearts: MAX_HEARTS,
+  pricing: "Free pilot \u2014 pay your own disclosed venue costs.",
+  cancellationPolicy: "Cancel in the app as soon as your plans change. Accepting and not showing up costs 1 heart.",
+  revealPolicy: "Exact venue and time arrive by email at 8 am Toronto time on the event day, and appear here too.",
+  heartsPolicy: "Everyone starts with 3 hearts. Show up to keep your hearts and get priority for offers. Losing all 3 hearts pauses Public Hangouts access."
+};
+
+// server/public-hangouts/validation.ts
+import { z as z3 } from "zod";
+
+// server/public-hangouts/time.ts
+var torontoFormatter = new Intl.DateTimeFormat("en-CA", {
+  timeZone: PUBLIC_TIMEZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23"
+});
+function localParts(date2) {
+  const parts = torontoFormatter.formatToParts(date2);
+  const get = (key) => Number(parts.find((p) => p.type === key).value);
+  return { year: get("year"), month: get("month"), day: get("day"), hour: get("hour"), minute: get("minute"), second: get("second") };
+}
+function localDate(date2) {
+  const p = localParts(date2);
+  return `${p.year}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
+}
+function isDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const d = /* @__PURE__ */ new Date(`${value}T12:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+function addDays(date2, count) {
+  const d = /* @__PURE__ */ new Date(`${date2}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + count);
+  return d.toISOString().slice(0, 10);
+}
+function weekday(date2) {
+  return (/* @__PURE__ */ new Date(`${date2}T12:00:00Z`)).getUTCDay();
+}
+function localInstant(date2, hour, minute = 0) {
+  if (!isDate(date2)) throw new Error("Invalid Toronto date.");
+  const [year, month, day] = date2.split("-").map(Number);
+  const wanted = Date.UTC(year, month - 1, day, hour, minute);
+  let instant = wanted;
+  for (let i = 0; i < 4; i++) {
+    const p2 = localParts(new Date(instant));
+    instant += wanted - Date.UTC(p2.year, p2.month - 1, p2.day, p2.hour, p2.minute, p2.second);
+  }
+  const p = localParts(new Date(instant));
+  if (p.hour !== hour || p.minute !== minute || localDate(new Date(instant)) !== date2) throw new Error("That local time does not exist.");
+  return new Date(instant).toISOString();
+}
+function ageOn(birthDate, now) {
+  const today = localDate(now);
+  return Number(today.slice(0, 4)) - Number(birthDate.slice(0, 4)) - (today.slice(5) < birthDate.slice(5) ? 1 : 0);
+}
+function defaultTimes(date2, window) {
+  const hour = window === "morning" ? 10 : window === "afternoon" ? 14 : 19;
+  return { startAt: localInstant(date2, hour), endAt: localInstant(date2, hour + 2) };
+}
+function withinWindow(date2, window, startAt, endAt) {
+  const start = new Date(startAt), end = new Date(endAt);
+  const w = WINDOWS.find((w2) => w2.id === window);
+  if (!w || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) return false;
+  return start < end && startAt >= localInstant(date2, w.startHour) && endAt <= localInstant(date2, w.endHour);
+}
+function overlaps(a, b) {
+  return a.startAt < b.endAt && b.startAt < a.endAt;
+}
+
+// server/public-hangouts/validation.ts
+var text2 = z3.string().trim().min(1).max(120);
+var optionalText = (max = 80) => z3.preprocess(
+  (v) => typeof v === "string" && v.trim() === "" ? void 0 : v,
+  z3.string().trim().max(max).optional()
+);
+var optionalEnum = (values) => z3.preprocess(
+  (v) => v === "" || v === null ? void 0 : v,
+  z3.enum(values).optional()
+);
+var list = (allowed, max = 30) => z3.array(z3.string().refine((v) => allowed.includes(v), "Unknown option")).max(max).refine((v) => new Set(v).size === v.length, "Remove duplicate choices");
+var customList = z3.array(text2).max(20).refine((v) => new Set(v).size === v.length, "Remove duplicate choices");
+var date = z3.string().refine(isDate, "Use a real date in YYYY-MM-DD format");
+var profileSchema = z3.object({
+  displayName: text2.max(60),
+  birthDate: date,
+  city: z3.literal("Toronto"),
+  languages: customList.refine((v) => v.length > 0, "Choose at least one language"),
+  interests: customList,
+  socialStyle: z3.enum(["quiet", "balanced", "outgoing"]),
+  maxSpend: z3.number().finite().min(0).max(1e3),
+  dietaryNeeds: list(publicCatalog.dietaryOptions),
+  accessibilityNeeds: list(publicCatalog.accessibilityOptions),
+  categories: list(CATEGORIES.map((c) => c.id)).refine((v) => v.length > 0, "Rank at least one activity category"),
+  regions: list(REGIONS).refine((v) => v.length > 0, "Rank at least one region"),
+  timeSlots: list(TIME_SLOTS.map((s) => s.id)).refine((v) => v.length > 0, "Choose at least one available time"),
+  excludedDates: z3.array(date).max(100),
+  emailOptIn: z3.literal(true, { errorMap: () => ({ message: "Event email consent is required for morning-of details." }) }),
+  guidelinesAccepted: z3.literal(true, { errorMap: () => ({ message: "Please accept the community guidelines." }) }),
+  status: z3.enum(["active", "paused", "left"]),
+  gender: optionalEnum(["male", "female", "non_binary", "prefer_not_to_say"]),
+  genderPreference: optionalEnum(["any", "balanced", "same_gender"]),
+  industry: optionalText(80),
+  relationshipStatus: optionalEnum(["single", "partnered", "married", "prefer_not_to_say"]),
+  activityLevel: optionalEnum(["low", "moderate", "high"]),
+  educationLevel: optionalEnum(["high_school", "college", "bachelors", "graduate", "other"]),
+  alcohol: optionalEnum(["never", "socially", "often", "prefer_not_to_say"]),
+  smoking: optionalEnum(["none", "occasional", "regular", "prefer_not_to_say"]),
+  personalityType: optionalText(20)
+});
+function validateProfile(input, now) {
+  const profile = profileSchema.parse(input);
+  if (ageOn(profile.birthDate, now) < 18) throw new PublicError("Public Hangouts is for adults aged 18 and over.");
+  return profile;
+}
+var venueSchema = z3.object({
+  name: text2,
+  address: text2.max(250),
+  city: z3.literal("Toronto"),
+  region: z3.string().refine((v) => REGIONS.includes(v), "Choose a Toronto region"),
+  activities: list(ACTIVITIES.map((a) => a.id)).refine((v) => v.length > 0, "Choose at least one activity"),
+  capacity: z3.number().int().min(5).max(8),
+  expectedSpend: z3.number().finite().min(0).max(1e3),
+  dietarySupport: list(publicCatalog.dietaryOptions),
+  accessibilitySupport: list(publicCatalog.accessibilityOptions),
+  contact: z3.string().trim().max(250),
+  callNotes: z3.string().trim().max(3e3),
+  active: z3.boolean(),
+  mapsRating: z3.preprocess((v) => v === "" || v === null ? void 0 : v, z3.number().finite().min(1).max(5).optional()),
+  mapsReviewCount: z3.preprocess((v) => v === "" || v === null ? void 0 : v, z3.number().int().min(0).max(1e5).optional())
+});
+var starRating = z3.union([z3.literal(1), z3.literal(2), z3.literal(3)]);
+var feedbackSchema = z3.object({
+  enjoyed: z3.boolean().optional(),
+  attendAgain: z3.boolean(),
+  comment: z3.string().trim().max(2e3).default(""),
+  eventRating: starRating.optional(),
+  venueRating: starRating.optional(),
+  badIncident: z3.string().trim().max(2e3).optional(),
+  participantRatings: z3.record(z3.string().uuid(), starRating).optional()
+}).refine((v) => v.enjoyed !== void 0 || v.eventRating !== void 0, {
+  message: "Provide an event rating (1\u20133 stars) or enjoyment response."
+});
+var proposalOptionsSchema = z3.object({
+  days: z3.number().int().min(3).max(14).default(14),
+  ageSpan: z3.number().int().min(3).max(15).default(10),
+  capacity: z3.number().int().min(5).max(8).default(6)
+});
+var eventRequestSchema = proposalOptionsSchema.omit({ days: true }).extend({
+  proposalKey: z3.string().regex(/^[a-f0-9]{64}$/),
+  venueId: z3.string().uuid(),
+  activity: z3.string(),
+  date,
+  window: z3.enum(["morning", "afternoon", "evening"])
+});
+var PublicError = class extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+};
+function assertPublic(value, message, status = 400) {
+  if (!value) throw new PublicError(message, status);
+}
+
+// server/public-hangouts/matching.ts
+import { createHash } from "node:crypto";
+function memberHearts(p) {
+  return typeof p.hearts === "number" ? Math.max(0, Math.min(MAX_HEARTS, Math.round(p.hearts))) : STARTING_HEARTS;
+}
+var points = (ranking, choice) => {
+  const index = ranking.indexOf(choice);
+  return index < 0 ? 0 : (ranking.length - index) / ranking.length;
+};
+function blocked(state, a, b) {
+  return state.blocks.some((pair) => pair.userId === a && pair.blockedUserId === b || pair.userId === b && pair.blockedUserId === a);
+}
+function occupied(state, userId, times, now, ignoreEventId) {
+  return Object.values(state.offers).some((o) => {
+    if (o.userId !== userId || o.eventId === ignoreEventId) return false;
+    if (o.status !== "accepted" && !(o.status === "pending" && o.deadline && o.deadline > now.toISOString())) return false;
+    const event = state.events[o.eventId];
+    return event && event.status !== "cancelled" && event.status !== "completed" && overlaps(event, times);
+  });
+}
+function eligible(state, p, venue, activity, date2, window, times, now, ignoreEventId) {
+  const category = ACTIVITIES.find((a) => a.id === activity)?.category;
+  return !!category && p.status === "active" && !p.suspended && memberHearts(p) > 0 && ageOn(p.birthDate, now) >= 18 && p.emailOptIn && p.guidelinesAccepted && p.city === venue.city && venue.active && venue.activities.includes(activity) && p.categories.includes(category) && p.regions.includes(venue.region) && p.timeSlots.includes(`${weekday(date2)}-${window}`) && !p.excludedDates.includes(date2) && p.maxSpend >= venue.expectedSpend && p.dietaryNeeds.every((n) => venue.dietarySupport.includes(n)) && p.accessibilityNeeds.every((n) => venue.accessibilitySupport.includes(n)) && !occupied(state, p.userId, times, now, ignoreEventId);
+}
+function lifestyleCompatibility(a, b) {
+  let compared = 0, matched = 0;
+  for (const key of ["activityLevel", "alcohol", "smoking", "relationshipStatus", "educationLevel"]) {
+    const va = a[key], vb = b[key];
+    if (va && vb && va !== "prefer_not_to_say" && vb !== "prefer_not_to_say") {
+      compared++;
+      if (va === vb) matched++;
+    }
+  }
+  if (a.industry && b.industry) {
+    compared++;
+    if (a.industry.toLowerCase() === b.industry.toLowerCase()) matched++;
+  }
+  return compared ? matched / compared : 0.5;
+}
+function pastCompatibility(state, aId, bId) {
+  if (aId === bId) return 0.5;
+  const scores = [];
+  for (const f of state.feedback) {
+    if (f.userId === aId && f.participantRatings?.[bId]) scores.push((f.participantRatings[bId] - 1) / 2);
+    if (f.userId === bId && f.participantRatings?.[aId]) scores.push((f.participantRatings[aId] - 1) / 2);
+  }
+  return scores.length ? scores.reduce((sum, v) => sum + v, 0) / scores.length : 0.5;
+}
+function computeGenderBalance(members) {
+  let male = 0, female = 0;
+  for (const m of members) {
+    if (m.gender === "male") male++;
+    else if (m.gender === "female") female++;
+  }
+  const binaryTotal = male + female;
+  if (binaryTotal < 2) return 0.7;
+  const minRatio = Math.min(male, female) / binaryTotal;
+  return Math.min(1, minRatio / 0.4);
+}
+function computeVenueScore(state, venue) {
+  const venueRatings = [];
+  for (const f of state.feedback) {
+    if (typeof f.venueRating === "number" && state.events[f.eventId]?.venue.id === venue.id) {
+      venueRatings.push((f.venueRating - 1) / 2);
+    }
+  }
+  const memberScore = venueRatings.length ? venueRatings.reduce((s, v) => s + v, 0) / venueRatings.length : null;
+  const mapsScore = typeof venue.mapsRating === "number" ? Math.max(0, Math.min(1, (venue.mapsRating - 1) / 4)) * (venue.mapsReviewCount ? Math.min(1, 0.7 + Math.log10(venue.mapsReviewCount + 1) * 0.1) : 0.85) : null;
+  if (memberScore !== null && mapsScore !== null) return memberScore * 0.7 + mapsScore * 0.3;
+  if (memberScore !== null) return memberScore;
+  if (mapsScore !== null) return mapsScore;
+  return 0.75;
+}
+function candidate(p, venue, activity, date2, window, now) {
+  const category = ACTIVITIES.find((a) => a.id === activity).category;
+  const hearts = memberHearts(p);
+  const breakdown = {
+    category: points(p.categories, category),
+    region: points(p.regions, venue.region),
+    time: points(p.timeSlots, `${weekday(date2)}-${window}`),
+    interests: 0,
+    socialStyle: 0,
+    hearts: Number((hearts / MAX_HEARTS).toFixed(2)),
+    compatibility: 0.5
+  };
+  return {
+    userId: p.userId,
+    displayName: p.displayName,
+    age: ageOn(p.birthDate, now),
+    hearts,
+    score: (breakdown.category + breakdown.region + breakdown.time) / 3,
+    breakdown
+  };
+}
+function groupCompatible(state, p, group, ageSpan, language, now) {
+  const all = [...group, p];
+  const ages = all.map((v) => ageOn(v.birthDate, now));
+  const sameGenderRequesters = all.filter((m) => m.genderPreference === "same_gender" && m.gender && m.gender !== "prefer_not_to_say");
+  if (sameGenderRequesters.length > 0) {
+    const requiredGender = sameGenderRequesters[0].gender;
+    if (all.some((m) => m.gender !== requiredGender)) return false;
+  }
+  return p.languages.includes(language) && Math.max(...ages) - Math.min(...ages) <= ageSpan && group.every((other) => !blocked(state, p.userId, other.userId));
+}
+function proposalFor(state, venue, activity, date2, window, capacity, ageSpan, now) {
+  const times = defaultTimes(date2, window);
+  if (times.startAt <= new Date(now.getTime() + 72 * 36e5).toISOString()) return [];
+  const pool2 = Object.values(state.profiles).filter((p) => eligible(state, p, venue, activity, date2, window, times, now));
+  const output = [], signatures = /* @__PURE__ */ new Set();
+  const anchorKeys = /* @__PURE__ */ new Set();
+  const vScore = computeVenueScore(state, venue);
+  for (const anchor of pool2.sort((a, b) => memberHearts(b) - memberHearts(a) || a.userId.localeCompare(b.userId))) {
+    for (const language of anchor.languages) {
+      const anchorAge = ageOn(anchor.birthDate, now);
+      const requiredGender = anchor.genderPreference === "same_gender" && anchor.gender && anchor.gender !== "prefer_not_to_say" ? anchor.gender : null;
+      const anchorKey = `${anchorAge}:${language}:${requiredGender || "any"}`;
+      if (anchorKeys.has(anchorKey)) continue;
+      anchorKeys.add(anchorKey);
+      const potential = pool2.filter((p) => ageOn(p.birthDate, now) >= anchorAge && ageOn(p.birthDate, now) <= anchorAge + ageSpan && p.languages.includes(language) && (!requiredGender || p.gender === requiredGender)).map((p) => {
+        const c = candidate(p, venue, activity, date2, window, now);
+        c.breakdown.interests = p.interests.length ? p.interests.filter((i) => anchor.interests.some((a) => a.toLowerCase() === i.toLowerCase())).length / p.interests.length : 0;
+        c.breakdown.socialStyle = p.socialStyle === anchor.socialStyle ? 1 : p.socialStyle === "balanced" || anchor.socialStyle === "balanced" ? 0.5 : 0;
+        const compat = (lifestyleCompatibility(p, anchor) + pastCompatibility(state, p.userId, anchor.userId)) / 2;
+        c.breakdown.compatibility = Number(compat.toFixed(2));
+        const heartRatio = (c.hearts ?? STARTING_HEARTS) / MAX_HEARTS;
+        c.score = c.score * 0.65 + c.breakdown.interests * 0.1 + c.breakdown.socialStyle * 0.1 + heartRatio * 0.1 + compat * 0.05;
+        return c;
+      }).sort((a, b) => b.score - a.score || (b.hearts ?? STARTING_HEARTS) - (a.hearts ?? STARTING_HEARTS) || a.userId.localeCompare(b.userId));
+      const selected = [], backups = [];
+      for (const person of potential) {
+        const group = selected.map((c) => state.profiles[c.userId]);
+        if (!groupCompatible(state, state.profiles[person.userId], group, ageSpan, language, now)) continue;
+        if (selected.length < Math.min(capacity, venue.capacity)) selected.push(person);
+        else if (backups.length < capacity * 2) backups.push(person);
+      }
+      if (selected.length < 5) continue;
+      const signature = selected.map((c) => c.userId).sort().join(":");
+      if (signatures.has(signature)) continue;
+      signatures.add(signature);
+      const selectedProfiles = selected.map((c) => state.profiles[c.userId]);
+      const gBalance = computeGenderBalance(selectedProfiles);
+      const avgCandidate = selected.reduce((n, c) => n + c.score, 0) / selected.length;
+      const totalScore = Math.round((avgCandidate * 0.85 + gBalance * 0.1 + vScore * 0.05) * 100);
+      const avgHearts = Math.round(selected.reduce((n, c) => n + (c.hearts ?? STARTING_HEARTS), 0) / selected.length * 10) / 10;
+      output.push({
+        key: createHash("sha256").update(JSON.stringify({
+          venue,
+          activity,
+          date: date2,
+          window,
+          capacity,
+          ageSpan,
+          language,
+          members: selectedProfiles.slice().sort((a, b) => a.userId.localeCompare(b.userId))
+        })).digest("hex"),
+        capacity,
+        ageSpan,
+        venueId: venue.id,
+        activity,
+        date: date2,
+        window,
+        ...times,
+        candidates: selected,
+        backups,
+        eligibleCount: potential.length,
+        score: totalScore,
+        ageRange: `${Math.min(...selected.map((c) => c.age))}\u2013${Math.max(...selected.map((c) => c.age))}`,
+        language,
+        genderBalanceScore: Math.round(gBalance * 100),
+        venueScore: Math.round(vScore * 100),
+        averageHearts: avgHearts,
+        warnings: []
+      });
+    }
+  }
+  return output.sort((a, b) => b.candidates.length - a.candidates.length || b.score - a.score);
+}
+function generateProposals(state, options, now) {
+  const proposals = [];
+  for (const venue of Object.values(state.venues).filter((v) => v.active)) {
+    for (const activity of venue.activities) {
+      for (let offset = 3; offset <= options.days; offset++) {
+        const date2 = addDays(localDate(now), offset);
+        for (const window of WINDOWS) proposals.push(...proposalFor(state, venue, activity, date2, window.id, options.capacity, options.ageSpan, now));
+      }
+    }
+  }
+  const result = proposals.sort((a, b) => b.candidates.length - a.candidates.length || b.score - a.score || a.startAt.localeCompare(b.startAt)).slice(0, 40);
+  for (const p of result) {
+    if (result.some((other) => other !== p && overlaps(other, p) && other.candidates.some((c) => p.candidates.some((pc) => pc.userId === c.userId)))) {
+      p.warnings.push("Competes with another proposal for some of the same people. Eligibility is rechecked at publication.");
+    }
+  }
+  return result;
+}
+function eligibleForEvent(state, p, event, group, now) {
+  return eligible(state, p, event.venue, event.activity, event.date, event.window, event, now, event.id) && groupCompatible(state, p, group.filter((g) => g.userId !== p.userId), event.ageSpan, event.language, now);
+}
+
+// server/public-hangouts/lifecycle.ts
+import { randomUUID } from "node:crypto";
+var eventOffers = (s, id) => Object.values(s.offers).filter((o) => o.eventId === id);
+var acceptedOffers = (s, id) => eventOffers(s, id).filter((o) => o.status === "accepted");
+var heldOffers = (s, id, now) => eventOffers(s, id).filter((o) => o.status === "accepted" || o.status === "pending" && !!o.deadline && o.deadline > now.toISOString());
+function recordAudit(s, actorId, action, entityId, now) {
+  s.audit.push({ id: randomUUID(), actorId, action, entityId, at: now.toISOString() });
+}
+function queueDelivery(s, event, userId, kind, dueAt, suffix = "") {
+  const key = `v3/${event.id}/${userId}/${kind}${suffix}`;
+  if (!s.deliveries.some((d) => d.key === key)) s.deliveries.push({
+    id: randomUUID(),
+    key,
+    userId,
+    eventId: event.id,
+    kind,
+    dueAt,
+    status: "pending",
+    attempts: 0
+  });
+}
+function cancelEvent(s, event, reason, now) {
+  if (event.status === "cancelled" || event.status === "completed") return;
+  event.status = "cancelled";
+  event.cancellationReason = reason;
+  for (const offer of eventOffers(s, event.id)) {
+    if (offer.status === "accepted" || offer.status === "pending") {
+      queueDelivery(s, event, offer.userId, "cancelled", now.toISOString());
+      offer.status = "cancelled";
+    } else if (offer.status === "waitlisted") offer.status = "cancelled";
+  }
+}
+function createInvitation(s, event, userId, now) {
+  const deadline = new Date(Math.min(now.getTime() + 24 * 36e5, Date.parse(event.cutoffAt))).toISOString();
+  const offer = {
+    id: randomUUID(),
+    eventId: event.id,
+    userId,
+    status: "pending",
+    deadline,
+    createdAt: now.toISOString()
+  };
+  s.offers[offer.id] = offer;
+  queueDelivery(s, event, userId, "offer", now.toISOString(), `/${offer.id}`);
+  return offer;
+}
+function reconcile(s, now, allowNewOffers = true) {
+  const iso = now.toISOString();
+  for (const event of Object.values(s.events)) {
+    if (event.status !== "offering" && event.status !== "confirmed") continue;
+    for (const o of eventOffers(s, event.id)) {
+      if (o.status === "pending" && (!o.deadline || o.deadline <= iso)) o.status = "expired";
+    }
+    const accepted = acceptedOffers(s, event.id);
+    if (iso >= event.cutoffAt) {
+      for (const o of eventOffers(s, event.id)) if (o.status === "pending" || o.status === "waitlisted") o.status = "expired";
+      if (accepted.length < 5) {
+        cancelEvent(s, event, "The minimum group of five was not reached. We\u2019ll look for another opportunity.", now);
+      } else if (event.endAt <= iso) {
+        event.status = "completed";
+        event.completedAt = iso;
+      } else if (event.status === "offering") {
+        event.status = "confirmed";
+        for (const o of accepted) queueDelivery(s, event, o.userId, "confirmed", iso, `/${iso}`);
+      }
+      continue;
+    }
+    if (accepted.length < 5 && event.status === "confirmed") {
+      event.status = "offering";
+      for (const o of accepted) queueDelivery(s, event, o.userId, "group_update", iso, `/${iso}`);
+    }
+    const held = heldOffers(s, event.id, now);
+    for (const id of allowNewOffers ? event.backupIds : []) {
+      if (held.length >= event.capacity) break;
+      if (eventOffers(s, event.id).some((o) => o.userId === id && o.status !== "waitlisted")) continue;
+      const profile = s.profiles[id];
+      if (!profile || !eligibleForEvent(s, profile, event, held.map((o) => s.profiles[o.userId]).filter(Boolean), now)) continue;
+      const waitlisted = eventOffers(s, event.id).find((o) => o.userId === id && o.status === "waitlisted");
+      if (waitlisted) {
+        waitlisted.status = "pending";
+        waitlisted.deadline = new Date(Math.min(now.getTime() + 24 * 36e5, Date.parse(event.cutoffAt))).toISOString();
+        queueDelivery(s, event, id, "offer", iso, `/${waitlisted.id}`);
+        held.push(waitlisted);
+      } else held.push(createInvitation(s, event, id, now));
+    }
+    if (accepted.length >= 5 && event.status === "offering") {
+      event.status = "confirmed";
+      for (const o of accepted) queueDelivery(s, event, o.userId, "confirmed", iso, `/${iso}`);
+    }
+  }
+}
+function withdrawMember(s, userId, now, allowNewOffers = true, includeAccepted = true) {
+  for (const offer of Object.values(s.offers)) {
+    const event = s.events[offer.eventId];
+    if (!event || !["offering", "confirmed"].includes(event.status)) continue;
+    if (offer.userId === userId && (["pending", "waitlisted"].includes(offer.status) || includeAccepted && offer.status === "accepted")) {
+      offer.status = "cancelled";
+      offer.respondedAt = now.toISOString();
+    }
+  }
+  reconcile(s, now, allowNewOffers);
+}
+function applyHeartChange(s, profile, delta, reason, actorId, now, allowNewOffers = true, meta = {}) {
+  s.heartEvents ||= [];
+  const before = memberHearts(profile);
+  const after = Math.max(0, Math.min(MAX_HEARTS, before + delta));
+  profile.hearts = after;
+  const entry = {
+    id: randomUUID(),
+    userId: profile.userId,
+    delta: after - before,
+    heartsAfter: after,
+    reason,
+    actorId,
+    at: now.toISOString(),
+    ...meta.note ? { note: meta.note } : {},
+    ...meta.eventId ? { eventId: meta.eventId } : {},
+    ...meta.reportId ? { reportId: meta.reportId } : {}
+  };
+  s.heartEvents.push(entry);
+  recordAudit(s, actorId, `hearts_${reason}_${after}`, profile.userId, now);
+  if (after === 0 && !profile.suspended) {
+    profile.suspended = true;
+    if (!s.suspensions.includes(profile.userId)) s.suspensions.push(profile.userId);
+    withdrawMember(s, profile.userId, now, allowNewOffers);
+    recordAudit(s, actorId, "member_auto_suspended_no_hearts", profile.userId, now);
+  }
+  return entry;
+}
+function erasePublicMember(s, userId, now, allowNewOffers = true, forgetModeration = false) {
+  withdrawMember(s, userId, now, allowNewOffers);
+  delete s.profiles[userId];
+  for (const [id, offer] of Object.entries(s.offers)) if (offer.userId === userId) delete s.offers[id];
+  s.feedback = s.feedback.filter((f) => f.userId !== userId);
+  s.reports = s.reports.filter((r) => r.userId !== userId && r.reportedUserId !== userId);
+  s.blocks = s.blocks.filter((b) => b.userId !== userId && b.blockedUserId !== userId);
+  s.deliveries = s.deliveries.filter((d) => d.userId !== userId);
+  s.audit = s.audit.filter((a) => a.actorId !== userId && a.entityId !== userId);
+  s.heartEvents = (s.heartEvents || []).filter((h) => h.userId !== userId);
+  if (forgetModeration) s.suspensions = s.suspensions.filter((id) => id !== userId);
+  for (const event of Object.values(s.events)) {
+    event.candidateIds = event.candidateIds.filter((id) => id !== userId);
+    event.backupIds = event.backupIds.filter((id) => id !== userId);
+    event.matchingSnapshot.candidates = event.matchingSnapshot.candidates.filter((c) => c.userId !== userId);
+    event.matchingSnapshot.backups = event.matchingSnapshot.backups.filter((c) => c.userId !== userId);
+  }
+}
+function activeGroup(s, event, now) {
+  return heldOffers(s, event.id, now).map((o) => s.profiles[o.userId]).filter(Boolean);
+}
+function prunePastEvents(s, now) {
+  const cutoff = new Date(now.getTime() - 90 * 864e5).toISOString();
+  const oldIds = new Set(Object.values(s.events).filter((e) => ["completed", "cancelled"].includes(e.status) && e.endAt < cutoff).map((e) => e.id));
+  for (const id of oldIds) delete s.events[id];
+  for (const [id, o] of Object.entries(s.offers)) if (oldIds.has(o.eventId)) delete s.offers[id];
+  s.feedback = s.feedback.filter((f) => !oldIds.has(f.eventId));
+  s.reports = s.reports.filter((r) => !oldIds.has(r.eventId));
+  s.deliveries = s.deliveries.filter((d) => !oldIds.has(d.eventId));
+  s.audit = s.audit.filter((a) => a.at >= cutoff);
+}
+
+// server/public-hangouts/projections.ts
+function memberProjection(s, userId, now) {
+  const profile = s.profiles[userId] || null;
+  const hearts = profile ? memberHearts(profile) : STARTING_HEARTS;
+  return {
+    profile: profile ? { ...profile, hearts } : null,
+    hearts,
+    heartHistory: (s.heartEvents || []).filter((h) => h.userId === userId).slice(-20).reverse(),
+    offers: Object.values(s.offers).filter((o) => o.userId === userId).map((o) => offerProjection(s, o, now)).sort((a, b) => a.event.date.localeCompare(b.event.date)),
+    blocks: s.blocks.filter((b) => b.userId === userId).map((b) => ({
+      userId: b.blockedUserId,
+      displayName: s.profiles[b.blockedUserId]?.displayName || "Former member"
+    }))
+  };
+}
+function offerProjection(s, offer, now) {
+  const e = s.events[offer.eventId];
+  const accepted = acceptedOffers(s, e.id);
+  const revealed = offer.status === "accepted" && ["confirmed", "completed"].includes(e.status) && e.revealAt <= now.toISOString();
+  const ages = accepted.map((o) => s.profiles[o.userId]).filter(Boolean).map((p) => ageOn(p.birthDate, now));
+  const w = WINDOWS.find((w2) => w2.id === e.window);
+  const spotsRemaining = Math.max(0, e.capacity - accepted.length);
+  const waitlistIdx = offer.status === "waitlisted" ? e.backupIds.indexOf(offer.userId) : -1;
+  const existingFeedback = s.feedback.find((f) => f.eventId === e.id && f.userId === offer.userId);
+  return {
+    id: offer.id,
+    eventId: e.id,
+    status: offer.status,
+    deadline: offer.deadline,
+    spotsRemaining,
+    ...waitlistIdx >= 0 ? { waitlistPosition: waitlistIdx + 1 } : {},
+    event: {
+      title: e.title,
+      activity: e.activity,
+      activityName: ACTIVITIES.find((a) => a.id === e.activity).name,
+      date: e.date,
+      window: e.window,
+      timeWindowLabel: `${w.name} (${w.startHour}:00\u2013${w.endHour}:00 Toronto time)`,
+      region: e.venue.region,
+      city: e.venue.city,
+      status: e.status,
+      expectedSpend: e.venue.expectedSpend,
+      acceptedCount: accepted.length,
+      capacity: e.capacity,
+      ageRange: ages.length >= 5 ? `${Math.min(...ages)}\u2013${Math.max(...ages)}` : e.matchingSnapshot.ageRange,
+      language: e.language,
+      revealAt: e.revealAt,
+      revealed,
+      ...revealed ? { venueName: e.venue.name, address: e.venue.address, startAt: e.startAt, endAt: e.endAt, calendarPath: `/events/${e.id}/calendar` } : {},
+      ...e.cancellationReason ? { cancellationReason: e.cancellationReason } : {}
+    },
+    canFeedback: offer.status === "accepted" && e.status === "completed",
+    ...existingFeedback ? {
+      submittedFeedback: {
+        eventRating: existingFeedback.eventRating,
+        venueRating: existingFeedback.venueRating,
+        enjoyed: existingFeedback.enjoyed,
+        attendAgain: existingFeedback.attendAgain,
+        comment: existingFeedback.comment,
+        ...existingFeedback.badIncident ? { badIncident: existingFeedback.badIncident } : {}
+      }
+    } : {}
+  };
+}
+function icsText(value) {
+  return value.replace(/\\/g, "\\\\").replace(/\r?\n/g, "\\n").replace(/;/g, "\\;").replace(/,/g, "\\,");
+}
+function eventCalendar(s, userId, eventId, now) {
+  const offer = Object.values(s.offers).find((o) => o.userId === userId && o.eventId === eventId);
+  if (!offer || !offerProjection(s, offer, now).event.revealed) return null;
+  const e = s.events[eventId];
+  const stamp = (iso) => iso.replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+  const lines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//Bridges//Public Hangouts//EN",
+    "CALSCALE:GREGORIAN",
+    "BEGIN:VEVENT",
+    `UID:public-${e.id}@buildmybridges.com`,
+    `DTSTAMP:${stamp(now.toISOString())}`,
+    `DTSTART:${stamp(e.startAt)}`,
+    `DTEND:${stamp(e.endAt)}`,
+    `SUMMARY:${icsText(e.title)}`,
+    `LOCATION:${icsText(`${e.venue.name}, ${e.venue.address}`)}`,
+    "END:VEVENT",
+    "END:VCALENDAR"
+  ];
+  return lines.flatMap((line) => {
+    const out = [];
+    let part = "";
+    for (const ch of line) {
+      if (Buffer.byteLength(part + ch) > 74) {
+        out.push(part);
+        part = " ";
+      }
+      part += ch;
+    }
+    return [...out, part];
+  }).join("\r\n") + "\r\n";
+}
+
+// server/public-hangouts/service.ts
+import { z as z4 } from "zod";
+var PublicHangoutsService = class {
+  constructor(store, clock = () => /* @__PURE__ */ new Date(), newOffersAllowed = true) {
+    this.store = store;
+    this.clock = clock;
+    this.newOffersAllowed = newOffersAllowed;
+  }
+  async run(fn) {
+    return this.store.transact(async (state) => {
+      const now = this.clock();
+      reconcile(state, now, this.newOffersAllowed);
+      prunePastEvents(state, now);
+      return fn(state, now);
+    });
+  }
+  member(userId) {
+    return this.run((s, now) => memberProjection(s, userId, now));
+  }
+  saveProfile(userId, body) {
+    return this.run((s, now) => {
+      const parsed = validateProfile(body, now), old = s.profiles[userId];
+      assertPublic(old || this.newOffersAllowed, "New Public Hangouts participation is temporarily paused.");
+      assertPublic(!old || parsed.birthDate === old.birthDate, "Birth date cannot be changed here. Contact support for a correction.");
+      assertPublic(old || Object.keys(s.profiles).length < 1e3, "The Toronto pilot is full. Please try again later.");
+      s.profiles[userId] = {
+        ...parsed,
+        userId,
+        hearts: old ? memberHearts(old) : STARTING_HEARTS,
+        suspended: old?.suspended || s.suspensions.includes(userId),
+        updatedAt: now.toISOString()
+      };
+      if (parsed.status !== "active") withdrawMember(s, userId, now, this.newOffersAllowed, parsed.status === "left");
+      recordAudit(s, userId, `profile_${parsed.status}`, userId, now);
+      return s.profiles[userId];
+    });
+  }
+  erase(userId, forgetModeration = false) {
+    return this.run((s, now) => {
+      erasePublicMember(s, userId, now, this.newOffersAllowed, forgetModeration);
+      return { success: true };
+    });
+  }
+  respond(userId, offerId, action) {
+    return this.run((s, now) => {
+      const o = s.offers[offerId];
+      assertPublic(o && o.userId === userId, "Offer not found.", 404);
+      const e = s.events[o.eventId];
+      assertPublic(!["cancelled", "completed"].includes(e.status), "This event is no longer accepting responses.", 409);
+      if (action === "accept") {
+        if (o.status === "accepted") return memberProjection(s, userId, now);
+        assertPublic(o.status === "pending" && !!o.deadline && o.deadline > now.toISOString() && e.cutoffAt > now.toISOString(), "This invitation has expired or is no longer available.", 409);
+        const p = s.profiles[userId];
+        assertPublic(p && eligibleForEvent(s, p, e, activeGroup(s, e, now), now), "Your profile, availability, or group compatibility changed. Please decline or contact support.", 409);
+        assertPublic(acceptedOffers(s, e.id).length < e.capacity, "This event is full.", 409);
+        o.status = "accepted";
+        queueDelivery(s, e, userId, "reveal", e.revealAt);
+        const reminderAt = new Date(Date.parse(e.startAt) - 2 * 36e5).toISOString();
+        queueDelivery(s, e, userId, "reminder", reminderAt);
+        if (e.status === "confirmed") queueDelivery(s, e, userId, "confirmed", now.toISOString());
+      } else {
+        const desired = action === "decline" ? "declined" : "cancelled";
+        if (o.status === desired) return memberProjection(s, userId, now);
+        assertPublic(action !== "decline" || o.status !== "accepted", "Use Cancel to release an accepted seat.");
+        assertPublic(["pending", "accepted", "waitlisted"].includes(o.status), "This response cannot be changed.", 409);
+        o.status = desired;
+      }
+      o.respondedAt = now.toISOString();
+      recordAudit(s, userId, `offer_${action}`, o.id, now);
+      reconcile(s, now, this.newOffersAllowed);
+      return memberProjection(s, userId, now);
+    });
+  }
+  saveVenue(actor, body, id) {
+    return this.run((s, now) => {
+      if (id) assertPublic(s.venues[id], "Venue not found.", 404);
+      const venue = { ...venueSchema.parse(body), id: id || randomUUID2() };
+      assertPublic(id || Object.keys(s.venues).length < 100, "The pilot supports up to 100 curated venues.");
+      s.venues[venue.id] = venue;
+      recordAudit(s, actor, "venue_saved", venue.id, now);
+      return venue;
+    });
+  }
+  proposals(body) {
+    return this.run((s, now) => ({ proposals: generateProposals(s, proposalOptionsSchema.parse(body), now) }));
+  }
+  createEvent(actor, body) {
+    return this.run((s, now) => {
+      const p = eventRequestSchema.parse(body), venue = s.venues[p.venueId];
+      assertPublic(venue?.active, "Choose an active curated venue.");
+      assertPublic(p.capacity <= venue.capacity, "Requested seats exceed venue capacity.");
+      const proposal = proposalFor(s, venue, p.activity, p.date, p.window, p.capacity, p.ageSpan, now).find((option) => option.key === p.proposalKey);
+      assertPublic(proposal, "This selected group is stale or its settings changed. Refresh proposals and review the group again.", 409);
+      assertPublic(!Object.values(s.events).some((e) => e.venue.id === venue.id && e.startAt === proposal.startAt && !["cancelled", "completed"].includes(e.status)), "A booking proposal already exists for this venue and time.", 409);
+      const event = {
+        id: randomUUID2(),
+        title: `${proposal.activity.replace(/-/g, " ")} with Bridges`,
+        venue: structuredClone(venue),
+        activity: p.activity,
+        date: p.date,
+        window: p.window,
+        startAt: proposal.startAt,
+        endAt: proposal.endAt,
+        revealAt: localInstant(p.date, 8),
+        cutoffAt: new Date(Date.parse(proposal.startAt) - 24 * 36e5).toISOString(),
+        capacity: p.capacity,
+        ageSpan: p.ageSpan,
+        status: "draft",
+        bookingReference: "",
+        venueConfirmedAt: null,
+        language: proposal.language,
+        candidateIds: proposal.candidates.map((c) => c.userId),
+        backupIds: proposal.backups.map((c) => c.userId),
+        matchingSnapshot: proposal,
+        createdAt: now.toISOString()
+      };
+      s.events[event.id] = event;
+      recordAudit(s, actor, "event_drafted", event.id, now);
+      return event;
+    });
+  }
+  confirmVenue(actor, id, body) {
+    return this.run((s, now) => {
+      const e = this.event(s, id);
+      assertPublic(e.status === "draft" || e.status === "venue_confirmed", "Published bookings cannot be silently edited. Cancel and re-offer instead.", 409);
+      const input = z4.object({
+        bookingReference: z4.string().trim().min(1).max(250),
+        startAt: z4.string().datetime({ offset: true }),
+        endAt: z4.string().datetime({ offset: true })
+      }).parse(body);
+      const startAt = new Date(input.startAt).toISOString(), endAt = new Date(input.endAt).toISOString();
+      assertPublic(withinWindow(e.date, e.window, startAt, endAt), "Keep the exact booking inside the advertised Toronto date/time window.");
+      assertPublic(Date.parse(startAt) - now.getTime() > 48 * 36e5, "Allow at least 48 hours before start for responses and the go/no-go cutoff.");
+      Object.assign(e, input, { startAt, endAt, cutoffAt: new Date(Date.parse(startAt) - 24 * 36e5).toISOString(), status: "venue_confirmed", venueConfirmedAt: now.toISOString() });
+      recordAudit(s, actor, "venue_confirmed", id, now);
+      return e;
+    });
+  }
+  publish(actor, id) {
+    return this.run((s, now) => {
+      const e = this.event(s, id);
+      if (e.status === "offering" || e.status === "confirmed") return e;
+      assertPublic(this.newOffersAllowed, "New offers are temporarily paused. Existing commitments remain available.", 409);
+      assertPublic(e.status === "venue_confirmed" && e.bookingReference && e.venueConfirmedAt, "Confirm the actual venue booking before sending offers.");
+      assertPublic(Date.parse(e.cutoffAt) - now.getTime() >= 24 * 36e5, "There is not enough time left for a full 24-hour response window.");
+      assertPublic(s.venues[e.venue.id]?.active, "This venue has been deactivated. Confirm another booking.");
+      const group = [];
+      for (const userId of e.candidateIds) {
+        const p = s.profiles[userId];
+        assertPublic(p && eligibleForEvent(s, p, e, group, now), "The proposed group is stale or conflicts with another booking. Refresh proposals.", 409);
+        group.push(p);
+      }
+      assertPublic(group.length >= 5 && group.length <= e.capacity, "The group must have five to eight compatible people.");
+      e.status = "offering";
+      for (const p of group) createInvitation(s, e, p.userId, now);
+      for (const userId of e.backupIds) {
+        const offerId = randomUUID2();
+        s.offers[offerId] = { id: offerId, eventId: id, userId, status: "waitlisted", deadline: null, createdAt: now.toISOString() };
+      }
+      recordAudit(s, actor, "offers_published", id, now);
+      return e;
+    });
+  }
+  cancel(actor, id, reason) {
+    return this.run((s, now) => {
+      const e = this.event(s, id);
+      assertPublic(e.status !== "completed", "A completed event cannot be cancelled.");
+      cancelEvent(s, e, reason, now);
+      recordAudit(s, actor, "event_cancelled", id, now);
+      return e;
+    });
+  }
+  complete(actor, id) {
+    return this.run((s, now) => {
+      const e = this.event(s, id);
+      assertPublic(e.status === "completed" || e.status === "confirmed" && e.endAt <= now.toISOString(), "Only a finished, confirmed event can be completed.");
+      e.status = "completed";
+      e.completedAt ||= now.toISOString();
+      recordAudit(s, actor, "event_completed", id, now);
+      return e;
+    });
+  }
+  admin() {
+    return this.run((s) => {
+      const venueRatings = {};
+      for (const venue of Object.values(s.venues)) {
+        const ratings = s.feedback.filter((f) => typeof f.venueRating === "number" && s.events[f.eventId]?.venue.id === venue.id).map((f) => f.venueRating);
+        venueRatings[venue.id] = {
+          average: ratings.length ? Math.round(ratings.reduce((a, b) => a + b, 0) / ratings.length * 100) / 100 : null,
+          count: ratings.length
+        };
+      }
+      const eventPerformance = {};
+      for (const event of Object.values(s.events)) {
+        const fb = s.feedback.filter((f) => f.eventId === event.id);
+        const evRatings = fb.map((f) => f.eventRating ?? (f.enjoyed ? 3 : 1));
+        const vnRatings = fb.filter((f) => typeof f.venueRating === "number").map((f) => f.venueRating);
+        eventPerformance[event.id] = {
+          predictedScore: event.matchingSnapshot?.score ?? 0,
+          averageEventRating: evRatings.length ? Math.round(evRatings.reduce((a, b) => a + b, 0) / evRatings.length * 100) / 100 : null,
+          averageVenueRating: vnRatings.length ? Math.round(vnRatings.reduce((a, b) => a + b, 0) / vnRatings.length * 100) / 100 : null,
+          responseCount: fb.length
+        };
+      }
+      return {
+        profiles: Object.values(s.profiles).map((p) => ({ ...p, hearts: memberHearts(p) })),
+        venues: Object.values(s.venues),
+        events: Object.values(s.events).map((e) => ({ ...e, offers: eventOffers(s, e.id) })),
+        reports: s.reports,
+        feedback: s.feedback,
+        audit: s.audit.slice(-200).reverse(),
+        deliveries: s.deliveries.slice(-300).reverse(),
+        heartEvents: (s.heartEvents || []).slice(-200).reverse(),
+        venueRatings,
+        eventPerformance
+      };
+    });
+  }
+  participants(userId, id) {
+    return this.run((s, now) => {
+      const view = memberProjection(s, userId, now).offers.find((o) => o.eventId === id);
+      assertPublic(view?.event.revealed, "Participant details are not available.", 403);
+      return { participants: acceptedOffers(s, id).filter((o) => o.userId !== userId).map((o) => ({
+        userId: o.userId,
+        displayName: s.profiles[o.userId]?.displayName || "Former member"
+      })) };
+    });
+  }
+  feedback(userId, id, body) {
+    return this.run((s, now) => {
+      const e = this.event(s, id);
+      const accepted = acceptedOffers(s, id);
+      assertPublic(e.status === "completed" && accepted.some((o) => o.userId === userId), "Feedback opens after an event you attended.", 403);
+      const parsed = feedbackSchema.parse(body);
+      if (parsed.participantRatings) {
+        const validPeers = new Set(accepted.map((o) => o.userId).filter((uid) => uid !== userId));
+        for (const peerId of Object.keys(parsed.participantRatings)) {
+          assertPublic(validPeers.has(peerId), "Compatibility ratings must reference other accepted participants from this event.");
+        }
+      }
+      const enjoyed = parsed.enjoyed ?? parsed.eventRating >= 2;
+      const data = {
+        enjoyed,
+        attendAgain: parsed.attendAgain,
+        comment: parsed.comment,
+        ...parsed.eventRating ? { eventRating: parsed.eventRating } : {},
+        ...parsed.venueRating ? { venueRating: parsed.venueRating } : {},
+        ...parsed.badIncident ? { badIncident: parsed.badIncident } : {},
+        ...parsed.participantRatings && Object.keys(parsed.participantRatings).length ? { participantRatings: parsed.participantRatings } : {}
+      };
+      const old = s.feedback.find((f) => f.eventId === id && f.userId === userId);
+      if (old) Object.assign(old, data);
+      else s.feedback.push({ ...data, id: randomUUID2(), userId, eventId: id, createdAt: now.toISOString() });
+      return { success: true };
+    });
+  }
+  report(userId, id, body) {
+    return this.run((s, now) => {
+      this.event(s, id);
+      assertPublic(eventOffers(s, id).some((o) => o.userId === userId), "You can report only an event offered to you.", 403);
+      const data = z4.object({ message: z4.string().trim().min(5).max(3e3), reportedUserId: z4.string().uuid().optional() }).parse(body);
+      if (data.reportedUserId) assertPublic(eventOffers(s, id).some((o) => o.userId === data.reportedUserId) && data.reportedUserId !== userId, "Choose a participant from this event.");
+      assertPublic(s.reports.filter((r) => r.eventId === id && r.userId === userId).length < 10, "Your reports have been received. Please contact support for further updates.");
+      s.reports.push({ ...data, reportedUserId: data.reportedUserId || null, id: randomUUID2(), userId, eventId: id, status: "open", createdAt: now.toISOString() });
+      return { success: true };
+    });
+  }
+  block(userId, target, remove = false) {
+    return this.run((s, now) => {
+      if (remove) s.blocks = s.blocks.filter((b) => b.userId !== userId || b.blockedUserId !== target);
+      else {
+        assertPublic(userId !== target && Object.values(s.events).some((e) => eventOffers(s, e.id).some((o) => o.userId === userId && o.status === "accepted") && eventOffers(s, e.id).some((o) => o.userId === target && o.status === "accepted")), "You can block a member from one of your accepted events.", 403);
+        if (!s.blocks.some((b) => b.userId === userId && b.blockedUserId === target)) s.blocks.push({ userId, blockedUserId: target });
+        for (const e of Object.values(s.events).filter((e2) => e2.endAt > now.toISOString() && ["offering", "confirmed"].includes(e2.status))) {
+          if (heldOffers(s, e.id, now).some((o) => o.userId === target)) {
+            for (const o of eventOffers(s, e.id)) if (o.userId === userId && ["pending", "accepted"].includes(o.status)) o.status = "cancelled";
+          }
+        }
+        reconcile(s, now, this.newOffersAllowed);
+      }
+      return { success: true };
+    });
+  }
+  suspend(actor, userId, suspended) {
+    return this.run((s, now) => {
+      const profile = s.profiles[userId];
+      assertPublic(profile, "Public profile not found.", 404);
+      profile.suspended = suspended;
+      s.suspensions = s.suspensions.filter((id) => id !== userId);
+      if (suspended) {
+        s.suspensions.push(userId);
+        withdrawMember(s, userId, now, this.newOffersAllowed);
+      } else if (memberHearts(profile) === 0) {
+        applyHeartChange(s, profile, 1, "restored", actor, now, this.newOffersAllowed, { note: "Restored by admin" });
+      }
+      recordAudit(s, actor, suspended ? "member_suspended" : "member_restored", userId, now);
+      return { success: true };
+    });
+  }
+  adjustHearts(actor, userId, input) {
+    return this.run((s, now) => {
+      const profile = s.profiles[userId];
+      assertPublic(profile, "Public profile not found.", 404);
+      const entry = applyHeartChange(s, profile, input.delta, "admin_adjustment", actor, now, this.newOffersAllowed, { note: input.note });
+      return { success: true, hearts: entry.heartsAfter, suspended: profile.suspended };
+    });
+  }
+  attendance(actor, id, attendance) {
+    return this.run((s, now) => {
+      const o = s.offers[id];
+      assertPublic(o?.status === "accepted" && s.events[o.eventId].status === "completed", "Attendance can only be recorded for an accepted seat after the event.");
+      o.attendance = attendance;
+      const profile = s.profiles[o.userId];
+      if (profile) {
+        if (attendance === "no_show" && !o.noShowHeartDeducted) {
+          o.noShowHeartDeducted = true;
+          applyHeartChange(s, profile, -1, "no_show", actor, now, this.newOffersAllowed, { eventId: o.eventId, note: "Did not attend an accepted hangout" });
+        } else if (attendance !== "no_show" && o.noShowHeartDeducted) {
+          o.noShowHeartDeducted = false;
+          applyHeartChange(s, profile, 1, "restored", actor, now, this.newOffersAllowed, { eventId: o.eventId, note: "Attendance updated from no-show" });
+        }
+      }
+      recordAudit(s, actor, `attendance_${attendance}`, id, now);
+      return { success: true };
+    });
+  }
+  review(actor, id, note, deductHeart = false) {
+    return this.run((s, now) => {
+      const report = s.reports.find((r) => r.id === id);
+      assertPublic(report, "Report not found.", 404);
+      report.status = "reviewed";
+      report.adminNote = note;
+      if (deductHeart && report.reportedUserId && !report.heartDeducted) {
+        const reported = s.profiles[report.reportedUserId];
+        assertPublic(reported, "Reported member profile not found.", 404);
+        report.heartDeducted = true;
+        applyHeartChange(s, reported, -1, "complaint_verified", actor, now, this.newOffersAllowed, {
+          reportId: report.id,
+          eventId: report.eventId,
+          note
+        });
+      }
+      recordAudit(s, actor, "report_reviewed", id, now);
+      return { success: true };
+    });
+  }
+  calendar(userId, id) {
+    return this.run((s, now) => eventCalendar(s, userId, id, now));
+  }
+  event(s, id) {
+    assertPublic(s.events[id], "Event not found.", 404);
+    return s.events[id];
+  }
+};
+
+// server/public-hangouts/delivery.ts
+import { randomUUID as randomUUID3 } from "node:crypto";
+function deliveryMessage(d, e) {
+  const summary = `${e.title} \xB7 ${e.date} \xB7 ${e.window} \xB7 ${e.venue.region}, Toronto`;
+  if (d.kind === "reveal") return {
+    subject: "Your Bridges event details",
+    text: `${summary}
+
+Meet at ${e.venue.name}
+${e.venue.address}
+${new Date(e.startAt).toLocaleString("en-CA", { timeZone: "America/Toronto", dateStyle: "full", timeStyle: "short" })} (Toronto time)
+Expected venue spend: CAD $${e.venue.expectedSpend}. There is no Bridges booking fee.
+Tell the venue you are with Bridges. Check your Public Hangouts page for updates or cancellation. If you need help, use the in-app report action.`
+  };
+  if (d.kind === "cancelled") return { subject: "Your Bridges event was cancelled", text: `${summary}
+
+${e.cancellationReason || "Please check Public Hangouts for an update."}
+No Bridges booking fee was charged.` };
+  if (d.kind === "group_update") return { subject: "Your Bridges group needs a replacement", text: `${summary}
+
+Someone\u2019s plans changed and the group is temporarily below five. Your seat remains reserved while we look for a compatible replacement. Check Public Hangouts for confirmation before travelling; the event will be cancelled if the minimum is not met.` };
+  if (d.kind === "confirmed") return { subject: "Your Bridges group is confirmed", text: `${summary}
+
+At least five people have accepted. Exact venue and time arrive by email at 8 am Toronto time on the event day and appear in Public Hangouts. Check the app for current status before travelling.` };
+  if (d.kind === "reminder") return { subject: "Your Bridges hangout is today", text: `${summary}
+
+Your exact venue and start time are now available in Public Hangouts and in your event-details email. Please check for any updates before travelling.` };
+  return { subject: "A Bridges hangout for you", text: `${summary}
+
+A free-pilot invitation is waiting in Public Hangouts. Open the app to see the response deadline, expected venue spend and cancellation terms, and accept or decline. The group needs five accepted attendees. Exact venue and time are revealed at 8 am Toronto time on the event day.` };
+}
+function stillRelevant(s, d, now) {
+  const event = s.events[d.eventId];
+  const offer = Object.values(s.offers).find((o) => o.eventId === d.eventId && o.userId === d.userId);
+  if (!event || !offer || !s.profiles[d.userId]?.emailOptIn) return false;
+  if (d.kind === "cancelled") return event.status === "cancelled" && offer.status === "cancelled";
+  if (d.kind === "offer") return offer.status === "pending" && !!offer.deadline && offer.deadline > now.toISOString() && event.cutoffAt > now.toISOString();
+  if (d.kind === "confirmed") return offer.status === "accepted" && event.status === "confirmed" && event.endAt > now.toISOString();
+  if (d.kind === "group_update") return offer.status === "accepted" && event.status === "offering" && event.endAt > now.toISOString();
+  return offer.status === "accepted" && event.status === "confirmed" && acceptedOffers(s, event.id).length >= 5 && event.revealAt <= now.toISOString() && event.endAt > now.toISOString();
+}
+async function processDeliveries(service, transport, sandbox = false) {
+  const result = { sent: 0, skipped: 0, failed: 0 };
+  for (let i = 0; i < 30; i++) {
+    const claim = await service.run((s, now) => {
+      for (const d of s.deliveries) {
+        if (d.status !== "pending" || d.dueAt > now.toISOString() || d.leaseUntil && d.leaseUntil > now.toISOString()) continue;
+        if (!stillRelevant(s, d, now)) {
+          d.status = "skipped";
+          result.skipped++;
+          continue;
+        }
+        if (d.kind === "offer" && !service.newOffersAllowed) continue;
+        d.attempts++;
+        d.leaseToken = randomUUID3();
+        d.leaseUntil = new Date(now.getTime() + 6e4).toISOString();
+        return { delivery: { ...d }, message: deliveryMessage(d, s.events[d.eventId]) };
+      }
+      return null;
+    });
+    if (!claim) break;
+    let delivered = false;
+    try {
+      if (!sandbox) await transport.send({ userId: claim.delivery.userId, ...claim.message, idempotencyKey: claim.delivery.key });
+      delivered = true;
+    } catch {
+    }
+    await service.run((s, now) => {
+      const d = s.deliveries.find((d2) => d2.id === claim.delivery.id);
+      if (!d || d.leaseToken !== claim.delivery.leaseToken) return;
+      delete d.leaseUntil;
+      delete d.leaseToken;
+      if (delivered) {
+        if (sandbox) d.preview = `${claim.message.subject}
+
+${claim.message.text}`;
+        d.status = "sent";
+        d.sentAt = now.toISOString();
+        delete d.lastError;
+        result.sent++;
+      } else {
+        d.lastError = "Delivery failed or outbound email is disabled; queued for retry.";
+        d.dueAt = new Date(now.getTime() + Math.min(d.attempts * 5, 60) * 6e4).toISOString();
+        result.failed++;
+      }
+    });
+  }
+  return result;
+}
+function emailTransport(findEmail) {
+  return {
+    async send(input) {
+      if (process.env.BRIDGES_V3_OUTBOUND_EMAIL !== "1") throw new Error("V3 outbound email is disabled.");
+      const email = await findEmail(input.userId);
+      if (!email || !process.env.RESEND_API_KEY) throw new Error("Event email is not configured.");
+      const response = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        signal: AbortSignal.timeout(1e4),
+        headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, "Content-Type": "application/json", "Idempotency-Key": input.idempotencyKey },
+        body: JSON.stringify({ from: "Bridges <noreply@buildmybridges.com>", to: [email], subject: input.subject, text: input.text })
+      });
+      if (!response.ok) throw new Error("Event email provider rejected the message.");
+    }
+  };
+}
+
+// server/public-hangouts/routes.ts
+import express from "express";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import rateLimit from "express-rate-limit";
+import { z as z5 } from "zod";
+
+// server/public-hangouts/origin.ts
+function allowedPublicOrigin(req, sandbox = false) {
+  const origin = req.get("origin");
+  if (!origin) return true;
+  const forwardedHost = (req.get("x-forwarded-host") || req.get("host") || "").split(",")[0].trim();
+  try {
+    const source = new URL(origin);
+    const target = new URL(`https://${forwardedHost}`);
+    if (!["http:", "https:"].includes(source.protocol)) return false;
+    if (source.host === target.host) return true;
+    return sandbox && process.env.NODE_ENV !== "production" && source.hostname === target.hostname && ["", "3001"].includes(source.port) && ["", "3001"].includes(target.port);
+  } catch {
+    return false;
+  }
+}
+
+// server/public-hangouts/private-preview.ts
+import { randomUUID as randomUUID4 } from "node:crypto";
+function createPrivateTestOffer(service, userId) {
+  return service.run((s, now) => {
+    const profile = s.profiles[userId];
+    assertPublic(profile?.status === "active" && !profile.suspended, "Save an active Public Hangouts profile first.");
+    const existing = Object.values(s.offers).find((o) => o.userId === userId && ["pending", "accepted"].includes(o.status) && ["offering", "confirmed"].includes(s.events[o.eventId]?.status));
+    assertPublic(!existing, "Accept, decline or cancel your current test offer before creating another.", 409);
+    for (const event2 of Object.values(s.events)) {
+      if (event2.bookingReference === "FICTIONAL-TEST-NOT-A-RESERVATION" && event2.candidateIds.includes(userId)) {
+        cancelEvent(s, event2, "Replaced by a new private test scenario.", now);
+      }
+    }
+    const activity = ACTIVITIES.find((a) => a.category === profile.categories[0]);
+    const region = profile.regions[0];
+    let date2 = "", window = "evening";
+    for (let offset = 4; offset <= 120; offset++) {
+      const candidate2 = addDays(localDate(now), offset);
+      const slot = profile.timeSlots.find((t) => t.startsWith(`${weekday(candidate2)}-`));
+      if (slot && !profile.excludedDates.includes(candidate2)) {
+        date2 = candidate2;
+        window = slot.split("-")[1];
+        break;
+      }
+    }
+    assertPublic(date2, "Choose an available date within the next four months.");
+    const fictionalIds = ["Alex", "Sam", "Jordan", "Taylor", "Casey"].map((name) => {
+      const id = randomUUID4();
+      s.profiles[id] = { ...structuredClone(profile), userId: id, displayName: `${name} (test participant)`, updatedAt: now.toISOString() };
+      return id;
+    });
+    const venue = {
+      id: randomUUID4(),
+      name: "Fictional Bridges Test Venue",
+      address: "TEST ONLY \u2014 no real venue or reservation",
+      city: "Toronto",
+      region,
+      activities: [activity.id],
+      capacity: 6,
+      expectedSpend: 0,
+      dietarySupport: [...profile.dietaryNeeds],
+      accessibilitySupport: [...profile.accessibilityNeeds],
+      contact: "Fictional test venue. Do not travel.",
+      callNotes: "Private owner test; not an actual venue booking.",
+      active: true
+    };
+    s.venues[venue.id] = venue;
+    const fixtureState = { ...s, profiles: Object.fromEntries([userId, ...fictionalIds].map((id) => [id, s.profiles[id]])) };
+    const proposal = proposalFor(fixtureState, venue, activity.id, date2, window, 6, 10, now).find((p) => p.candidates.some((c) => c.userId === userId));
+    assertPublic(proposal, "Your current availability conflicts with a test booking. Adjust it and try again.");
+    const event = {
+      id: randomUUID4(),
+      title: `TEST ONLY: ${activity.name} with Bridges`,
+      venue,
+      activity: activity.id,
+      date: date2,
+      window,
+      startAt: proposal.startAt,
+      endAt: proposal.endAt,
+      revealAt: localInstant(date2, 8),
+      cutoffAt: new Date(Date.parse(proposal.startAt) - 864e5).toISOString(),
+      capacity: 6,
+      ageSpan: 10,
+      status: "offering",
+      bookingReference: "FICTIONAL-TEST-NOT-A-RESERVATION",
+      venueConfirmedAt: now.toISOString(),
+      language: proposal.language,
+      candidateIds: proposal.candidates.map((c) => c.userId),
+      backupIds: [],
+      matchingSnapshot: proposal,
+      createdAt: now.toISOString()
+    };
+    s.events[event.id] = event;
+    for (const id of event.candidateIds) {
+      const offer = createInvitation(s, event, id, now);
+      if (fictionalIds.includes(id)) {
+        offer.status = "accepted";
+        offer.respondedAt = now.toISOString();
+      }
+    }
+    reconcile(s, now);
+    recordAudit(s, userId, "private_test_offer_created", event.id, now);
+    return memberProjection(s, userId, now);
+  });
+}
+
+// server/public-hangouts/routes.ts
+function registerPublicRoutes(app2, options) {
+  const root = "/api/v3/public-hangouts", router = express.Router();
+  const webBase = options.webBase || "";
+  const allowed = (req) => !options.canAccess || !!req.session?.userId && options.canAccess(req.session.userId);
+  const enabledFor = (req) => options.enabled && allowed(req);
+  const isAdmin = (req) => enabledFor(req) && !!req.session?.userId && options.isAdmin(req.session.userId);
+  router.use((_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    next();
+  });
+  router.get("/status", (req, res) => res.json({
+    enabled: enabledFor(req),
+    sandbox: options.sandbox,
+    isAdmin: isAdmin(req),
+    ...options.previewOnly && enabledFor(req) ? { previewOnly: true } : {}
+  }));
+  router.use((_req, res, next) => options.enabled && options.service ? next() : res.status(404).json({ message: "Public Hangouts is not enabled." }));
+  router.use((req, res, next) => req.session?.userId ? next() : res.status(401).json({ message: "Sign in to continue." }));
+  router.use((req, res, next) => allowed(req) ? next() : res.status(404).json({ message: "Public Hangouts is not enabled." }));
+  router.use((req, res, next) => {
+    if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+    if (!allowedPublicOrigin(req, options.sandbox)) {
+      return res.status(403).json({ message: "Cross-site requests are not allowed." });
+    }
+    if (!req.is("application/json")) return res.status(415).json({ message: "Send application/json." });
+    next();
+  });
+  router.use(rateLimit({ windowMs: 6e4, limit: 180, standardHeaders: true, legacyHeaders: false }));
+  const service = options.service;
+  const uid = (req) => req.session.userId;
+  const param = (req, name) => z5.string().uuid().parse(req.params[name]);
+  const action = (fn) => async (req, res, next) => {
+    try {
+      res.json(await fn(req));
+    } catch (e) {
+      next(e);
+    }
+  };
+  router.get("/catalog", (_req, res) => res.json(publicCatalog));
+  router.get("/me", action((req) => service.member(uid(req))));
+  router.put("/profile", action((req) => service.saveProfile(uid(req), req.body)));
+  router.delete("/profile", action((req) => service.erase(uid(req))));
+  if (options.previewOnly) {
+    router.post("/preview/offer", action((req) => createPrivateTestOffer(service, uid(req))));
+  }
+  router.post("/offers/:id/respond", action((req) => service.respond(uid(req), param(req, "id"), z5.object({ action: z5.enum(["accept", "decline", "cancel"]) }).parse(req.body).action)));
+  router.get("/events/:id/participants", action((req) => service.participants(uid(req), param(req, "id"))));
+  router.post("/events/:id/feedback", action((req) => service.feedback(uid(req), param(req, "id"), req.body)));
+  router.post("/events/:id/reports", action((req) => service.report(uid(req), param(req, "id"), req.body)));
+  router.post("/blocks", action((req) => service.block(uid(req), z5.object({ blockedUserId: z5.string().uuid() }).parse(req.body).blockedUserId)));
+  router.delete("/blocks/:id", action((req) => service.block(uid(req), param(req, "id"), true)));
+  router.get("/events/:id/calendar", async (req, res, next) => {
+    try {
+      const calendar = await service.calendar(uid(req), param(req, "id"));
+      if (!calendar) return res.status(403).json({ message: "Calendar details are available only to accepted attendees after the morning reveal." });
+      res.setHeader("Content-Disposition", 'attachment; filename="bridges-hangout.ics"');
+      res.type("text/calendar").send(calendar);
+    } catch (e) {
+      next(e);
+    }
+  });
+  router.use("/admin", (req, res, next) => isAdmin(req) ? next() : res.status(403).json({ message: "Bridges admin access is required." }));
+  router.get("/admin/dashboard", action(() => service.admin()));
+  router.post("/admin/venues", action((req) => service.saveVenue(uid(req), req.body)));
+  router.put("/admin/venues/:id", action((req) => service.saveVenue(uid(req), req.body, param(req, "id"))));
+  router.post("/admin/proposals", action((req) => service.proposals(req.body)));
+  router.post("/admin/events", action((req) => service.createEvent(uid(req), req.body)));
+  router.post("/admin/events/:id/confirm-venue", action((req) => service.confirmVenue(uid(req), param(req, "id"), req.body)));
+  router.post("/admin/events/:id/publish", action((req) => service.publish(uid(req), param(req, "id"))));
+  router.post("/admin/events/:id/cancel", action((req) => service.cancel(uid(req), param(req, "id"), z5.object({ reason: z5.string().trim().min(3).max(1e3) }).parse(req.body).reason)));
+  router.post("/admin/events/:id/complete", action((req) => service.complete(uid(req), param(req, "id"))));
+  router.post("/admin/profiles/:id/suspend", action((req) => service.suspend(uid(req), param(req, "id"), z5.object({ suspended: z5.boolean() }).parse(req.body).suspended)));
+  router.post("/admin/profiles/:id/hearts", action((req) => service.adjustHearts(uid(req), param(req, "id"), z5.object({ delta: z5.union([z5.literal(-1), z5.literal(1)]), note: z5.string().trim().max(500).optional() }).parse(req.body))));
+  router.post("/admin/offers/:id/attendance", action((req) => service.attendance(uid(req), param(req, "id"), z5.object({ attendance: z5.enum(["attended", "no_show", "unknown"]) }).parse(req.body).attendance)));
+  router.post("/admin/reports/:id/review", action((req) => {
+    const body = z5.object({ note: z5.string().trim().min(1).max(2e3), deductHeart: z5.boolean().optional().default(false) }).parse(req.body);
+    return service.review(uid(req), param(req, "id"), body.note, body.deductHeart);
+  }));
+  router.post("/admin/tick", action(() => processDeliveries(service, options.transport, options.sandbox || options.previewOnly)));
+  router.use((error, _req, res, _next) => {
+    if (error instanceof z5.ZodError) return res.status(400).json({ message: error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+    if (error instanceof PublicError) return res.status(error.status).json({ message: error.message });
+    console.error("[public-hangouts] Request failed");
+    res.status(503).json({ message: "Public Hangouts is temporarily unavailable. Your saved commitments have not been discarded." });
+  });
+  app2.use(root, router);
+  if (options.enabled) {
+    const assets = path.resolve("server/public-hangouts/web");
+    app2.use("/public-hangouts/assets", express.static(assets, { index: false, dotfiles: "deny" }));
+    for (const route of ["/public-hangouts/member", "/public-hangouts/admin"]) {
+      app2.get(route, (_req, res) => {
+        const config = `<script>window.V3_API_BASE=${JSON.stringify(webBase + root)};window.V3_AUTH_BASE=${JSON.stringify(options.authBase || "/api/auth")};window.V3_SANDBOX=${options.sandbox};</script>`;
+        const html = readFileSync(path.join(assets, "index.html"), "utf8").replaceAll("__V3_ASSET_BASE__", `${webBase}/public-hangouts/assets`);
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Referrer-Policy", "same-origin");
+        res.type("html").send(html.replace("</head>", `${config}</head>`));
+      });
+    }
+  }
+}
+
+// server/public-hangouts/integration.ts
+var liveService;
+function configuredService() {
+  return liveService ||= new PublicHangoutsService(new PgPublicStore(createPublicPool(), true), void 0, process.env.BRIDGES_V3_OFFERS_PAUSED !== "1");
+}
+function registerPublicHangouts(app2, findEmail) {
+  const allowed = new Set((process.env.BRIDGES_V3_ALLOWED_USER_IDS || "").split(",").map((id) => id.trim()).filter(Boolean));
+  const configured = process.env.BRIDGES_V3_DATABASE_URL || process.env.BRIDGES_V3_USE_MANAGED_DATABASE === "1" && process.env.DATABASE_URL && process.env.SUPABASE_URL;
+  const enabled = process.env.BRIDGES_V3_ENABLED === "1" && allowed.size > 0 && !!configured;
+  const previewOnly = process.env.BRIDGES_V3_OWNER_PREVIEW === "1";
+  const admins = new Set((process.env.BRIDGES_V3_ADMIN_USER_IDS || "").split(",").map((id) => id.trim()).filter(Boolean));
+  const transport = previewOnly ? { send: async () => {
+    throw new Error("Real email delivery is unavailable in the private test.");
+  } } : emailTransport(findEmail);
+  registerPublicRoutes(app2, {
+    enabled,
+    sandbox: false,
+    previewOnly,
+    canAccess: (id) => allowed.has(id),
+    isAdmin: (id) => admins.has(id),
+    transport,
+    ...enabled ? { service: configuredService() } : {}
+  });
+  if (enabled) {
+    setInterval2(() => {
+      processDeliveries(configuredService(), transport, previewOnly).catch(() => console.error("[public-hangouts] Outbox worker unavailable."));
+    }, 6e4);
+  }
+}
+async function deletePublicHangoutsAccount(userId) {
+  if (!process.env.BRIDGES_V3_DATABASE_URL && process.env.BRIDGES_V3_USE_MANAGED_DATABASE !== "1") return;
+  await configuredService().erase(userId, true);
+}
+
 // server/routes.ts
 init_db();
 import bcrypt from "bcryptjs";
 import session from "express-session";
 import connectPgSimple from "connect-pg-simple";
-import rateLimit from "express-rate-limit";
+import rateLimit2 from "express-rate-limit";
 import crypto from "crypto";
 
 // server/googleSheets.ts
@@ -464,9 +2181,9 @@ async function getUncachableGoogleSheetClient() {
 
 // server/prompts-sync.ts
 import * as fs from "fs";
-import * as path from "path";
-var CACHE_FILE = path.resolve(process.cwd(), "data", "prompts-cache.json");
-var SPREADSHEET_ID_FILE = path.resolve(process.cwd(), "data", "spreadsheet-id.txt");
+import * as path2 from "path";
+var CACHE_FILE = path2.resolve(process.cwd(), "data", "prompts-cache.json");
+var SPREADSHEET_ID_FILE = path2.resolve(process.cwd(), "data", "spreadsheet-id.txt");
 var SYNC_INTERVAL_MS = 24 * 60 * 60 * 1e3;
 var TAB_NAMES = [
   "Circle 1 Call",
@@ -502,14 +2219,14 @@ function inferAllowedActions(prompt) {
 function buildDefaultPromptActions(prompts) {
   const result = {};
   for (const group of [prompts.labelPrompts, prompts.interestPrompts]) {
-    for (const list of Object.values(group)) {
-      for (const prompt of list) result[prompt] = inferAllowedActions(prompt);
+    for (const list2 of Object.values(group)) {
+      for (const prompt of list2) result[prompt] = inferAllowedActions(prompt);
     }
   }
   return result;
 }
 function ensureDataDir() {
-  const dataDir = path.resolve(process.cwd(), "data");
+  const dataDir = path2.resolve(process.cwd(), "data");
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
   }
@@ -1142,7 +2859,7 @@ async function initPromptSync() {
 // server/push-notifications.ts
 init_db();
 init_schema();
-import { isNotNull, eq as eq2 } from "drizzle-orm";
+import { isNotNull, eq as eq4 } from "drizzle-orm";
 
 // server/birthday-utils.ts
 function getDaysUntilBirthdayInTz(birthday, timezone) {
@@ -1197,22 +2914,26 @@ var PRIORITY_COHORT_SIZE = 3;
 var CIRCLE_COOLDOWN_DAYS = {
   1: 7,
   2: 5,
-  3: 15
+  3: 15,
+  4: 30
 };
 var ELEVATION_SCORE_BONUS = {
   1: 3e3,
   2: 1500,
-  3: 1001
+  3: 1001,
+  4: 500
 };
 var ELEVATION_DELAY_HOURS = {
   1: 24,
   2: 48,
-  3: 72
+  3: 72,
+  4: 96
 };
 var ELEVATION_LIFETIME_HOURS = {
   1: 6 * 24,
   2: 7 * 24,
-  3: 8 * 24
+  3: 8 * 24,
+  4: 216
 };
 function elevationBonusForAge(circleLevel, ageHours) {
   if (ageHours === null || ageHours < ELEVATION_DELAY_HOURS[circleLevel] || ageHours >= ELEVATION_LIFETIME_HOURS[circleLevel]) {
@@ -1233,7 +2954,7 @@ function scorePrioritySuggestion(circleLevel, daysSinceLastSuggested, daysSinceC
   } else {
     score += Math.min(daysSinceLastSuggested * 12, 150);
   }
-  const freshThreshold = { 1: 2, 2: 5, 3: 10 };
+  const freshThreshold = { 1: 2, 2: 5, 3: 10, 4: 10 };
   if (daysSinceContact !== null && daysSinceContact < freshThreshold[circleLevel]) {
     score -= (freshThreshold[circleLevel] - daysSinceContact) * 50;
   }
@@ -1249,22 +2970,41 @@ function selectSuggestionForDelivery(priorityCohort, lastSuccessfulContactIds) {
   return priorityCohort.find((contact) => !recentlyDelivered.has(contact.id)) ?? priorityCohort.find((contact) => contact.id !== lastSuccessfulContactIds[0]) ?? priorityCohort[0];
 }
 
+// shared/contact-cooldown.ts
+function isContactOnCooldown(contact, now = /* @__PURE__ */ new Date()) {
+  if (!contact.notificationsCooldownUntil) return false;
+  const until = new Date(contact.notificationsCooldownUntil).getTime();
+  return Number.isFinite(until) && until > now.getTime();
+}
+
 // shared/reminder-thresholds.ts
 var CHECKIN_THRESHOLDS = {
-  1: 14,
+  1: 30,
   2: 45,
-  3: 160
+  3: 160,
+  4: 320
 };
 var NEW_CONTACT_GRACE_DAYS = 7;
-function isCheckinQuickPickEligible(circleLevel, daysSinceContact, daysSinceCreated, emptyPromptDueAt, now = /* @__PURE__ */ new Date()) {
+function getCheckinThreshold(circleLevel, contact) {
+  if (circleLevel !== 1) return CHECKIN_THRESHOLDS[circleLevel];
+  const lastContacted = contact.lastContacted instanceof Date ? contact.lastContacted.toISOString() : contact.lastContacted ?? "";
+  const input = JSON.stringify([contact.id, lastContacted]);
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash = Math.imul(hash ^ input.charCodeAt(i), 16777619);
+  }
+  return 30 + (hash >>> 0) % 61;
+}
+function isCheckinQuickPickEligible(contact, circleLevel, daysSinceContact, daysSinceCreated, emptyPromptDueAt, now = /* @__PURE__ */ new Date()) {
+  if (isContactOnCooldown(contact, now)) return false;
   if (daysSinceContact !== null) {
-    return daysSinceContact > CHECKIN_THRESHOLDS[circleLevel];
+    return daysSinceContact > getCheckinThreshold(circleLevel, contact);
   }
   if (emptyPromptDueAt) {
     const due = new Date(emptyPromptDueAt);
     return !Number.isNaN(due.getTime()) && now.getTime() > due.getTime();
   }
-  if (circleLevel === 3) return false;
+  if (circleLevel >= 3) return false;
   if (daysSinceCreated === null) return false;
   const isNewUncontactedContact = daysSinceCreated <= NEW_CONTACT_GRACE_DAYS;
   if (isNewUncontactedContact) return false;
@@ -1322,7 +3062,7 @@ function buildBirthdayDayOfMessages(contact, timezone) {
       contactId: contact.id,
       notifType: "birthday"
     });
-  } else if (contact.circleLevel === 3) {
+  } else if (contact.circleLevel === 3 || contact.circleLevel === 4) {
     messages.push({
       title: `${contact.name}'s birthday`,
       body: `Today is ${contact.name}'s birthday.`,
@@ -1338,7 +3078,7 @@ function buildReminderMessages(contact, timezone) {
   if (contact.circleLevel === 1) {
     const daysSinceContact = getContactDaysSince(contact.lastContacted, timezone);
     const daysSinceCreated = getContactDaysSince(contact.createdAt, timezone);
-    if (isCheckinQuickPickEligible(1, daysSinceContact, daysSinceCreated, contact.emptyLastContactPromptDueAt)) {
+    if (isCheckinQuickPickEligible(contact, 1, daysSinceContact, daysSinceCreated, contact.emptyLastContactPromptDueAt)) {
       messages.push({
         title: `Check in with ${contact.name}`,
         body: `Open the app to confirm when you last spoke.`,
@@ -1381,7 +3121,7 @@ function buildReminderMessages(contact, timezone) {
   } else if (contact.circleLevel === 2) {
     const daysSinceContact = getContactDaysSince(contact.lastContacted, timezone);
     const daysSinceCreated = getContactDaysSince(contact.createdAt, timezone);
-    if (isCheckinQuickPickEligible(2, daysSinceContact, daysSinceCreated, contact.emptyLastContactPromptDueAt)) {
+    if (isCheckinQuickPickEligible(contact, 2, daysSinceContact, daysSinceCreated, contact.emptyLastContactPromptDueAt)) {
       messages.push({
         title: `Check in with ${contact.name}`,
         body: `Open the app to confirm when you last spoke.`,
@@ -1398,10 +3138,10 @@ function buildReminderMessages(contact, timezone) {
       });
     }
     buildCustomReminderMessages(contact, [7, 0], timezone, messages);
-  } else if (contact.circleLevel === 3) {
+  } else if (contact.circleLevel === 3 || contact.circleLevel === 4) {
     const daysSinceContact3 = getContactDaysSince(contact.lastContacted, timezone);
     const daysSinceCreated = getContactDaysSince(contact.createdAt, timezone);
-    if (isCheckinQuickPickEligible(3, daysSinceContact3, daysSinceCreated, contact.emptyLastContactPromptDueAt)) {
+    if (isCheckinQuickPickEligible(contact, contact.circleLevel, daysSinceContact3, daysSinceCreated, contact.emptyLastContactPromptDueAt)) {
       messages.push({
         title: `Check in with ${contact.name}`,
         body: `Open the app to confirm when you last spoke.`,
@@ -1428,8 +3168,8 @@ function buildCustomReminderMessages(contact, milestones, timezone, messages) {
     if (!milestones.includes(daysUntil)) continue;
     if (daysUntil === 0) {
       messages.push({
-        title: `${cr.label} \u2014 ${contact.name}`,
-        body: `Today is ${contact.name}'s ${cr.label}.`,
+        title: contact.circleLevel === 4 && cr.label === "Reach out" ? `Reach out to ${contact.name}` : `${cr.label} \u2014 ${contact.name}`,
+        body: contact.circleLevel === 4 && cr.label === "Reach out" ? `A reminder to reach out to ${contact.name}.` : `Today is ${contact.name}'s ${cr.label}.`,
         contactId: contact.id,
         notifType: "custom"
       });
@@ -1490,6 +3230,7 @@ async function pruneOldNotificationLog() {
            'suggestion',
            'suggestion_push',
            'suggestion_dismissed',
+           'elevation',
            'suggestion_priority_1',
            'suggestion_priority_2',
            'suggestion_priority_3'
@@ -1658,13 +3399,13 @@ function parseIntlHour(raw) {
   return h === 24 ? 0 : h;
 }
 function normalizeNotificationTimezone(timezone) {
-  const candidate = timezone || "UTC";
+  const candidate2 = timezone || "UTC";
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: candidate }).format(/* @__PURE__ */ new Date(0));
-    return candidate;
+    new Intl.DateTimeFormat("en-US", { timeZone: candidate2 }).format(/* @__PURE__ */ new Date(0));
+    return candidate2;
   } catch {
     console.warn(
-      `[push] Unrecognised notification timezone "${candidate}"; using UTC for delivery checks.`
+      `[push] Unrecognised notification timezone "${candidate2}"; using UTC for delivery checks.`
     );
     return "UTC";
   }
@@ -1747,7 +3488,7 @@ async function sendRemindersForUserUnlocked(userId, pushToken, timezone, schedul
     );
     return 0;
   }
-  const userContacts = await db.select().from(contacts).where(eq2(contacts.userId, userId));
+  const userContacts = await db.select().from(contacts).where(eq4(contacts.userId, userId));
   const nineAmBirthdayMsgs = [];
   const nineAmCustomMsgs = [];
   const nineAmMilestoneMsgs = [];
@@ -1783,12 +3524,12 @@ async function sendRemindersForUserUnlocked(userId, pushToken, timezone, schedul
     const circle = contact.circleLevel;
     const days = getContactDaysSince(contact.lastContacted, tz);
     if (circle === 1) {
-      return 100 + (days === null ? 80 : Math.min(80, 30 + Math.floor((days - CHECKIN_THRESHOLDS[1]) * 3)));
+      return 100 + (days === null ? 80 : Math.min(80, 30 + Math.floor((days - getCheckinThreshold(1, contact)) * 3)));
     }
     if (circle === 2) {
       return 60 + (days === null ? 60 : Math.min(60, 20 + Math.floor((days - CHECKIN_THRESHOLDS[2]) * 1.2)));
     }
-    return 30 + (days === null ? 0 : Math.min(30, Math.floor((days - CHECKIN_THRESHOLDS[3]) * 0.4)));
+    return 30 + (days === null ? 0 : Math.min(30, Math.floor((days - CHECKIN_THRESHOLDS[circle]) * 0.4)));
   };
   const sortRemindersByVisiblePriority = (messages) => messages.sort(
     (a, b) => reminderPriority(b) - reminderPriority(a) || a.title.localeCompare(b.title) || (a.contactId ?? "").localeCompare(b.contactId ?? "")
@@ -1805,7 +3546,8 @@ async function sendRemindersForUserUnlocked(userId, pushToken, timezone, schedul
          AND (
            (c.circle_level = 1 AND nl.sent_at > NOW() - INTERVAL '7 days')  OR
            (c.circle_level = 2 AND nl.sent_at > NOW() - INTERVAL '5 days')  OR
-           (c.circle_level = 3 AND nl.sent_at > NOW() - INTERVAL '15 days')
+           (c.circle_level = 3 AND nl.sent_at > NOW() - INTERVAL '15 days') OR
+           (c.circle_level = 4 AND nl.sent_at > NOW() - INTERVAL '30 days')
          )`,
       [userId]
     );
@@ -1964,9 +3706,9 @@ async function sendDailyReminders() {
 }
 async function sendHangoutFinalizedNotifications(planId, organizerUserId) {
   try {
-    const [plan] = await db.select().from(hangoutPlans).where(eq2(hangoutPlans.id, planId));
+    const [plan] = await db.select().from(hangoutPlans).where(eq4(hangoutPlans.id, planId));
     if (!plan) return;
-    const options = await db.select().from(hangoutOptions).where(eq2(hangoutOptions.planId, planId));
+    const options = await db.select().from(hangoutOptions).where(eq4(hangoutOptions.planId, planId));
     const timeOption = options.find(
       (o) => o.id === plan.finalizedTimeOptionId
     );
@@ -1987,11 +3729,11 @@ async function sendHangoutFinalizedNotifications(planId, organizerUserId) {
 }
 function hasHomeReminder(contact, timezone, now) {
   const circle = contact.circleLevel;
-  if (![1, 2, 3].includes(circle)) return false;
-  const daysSinceContact = getContactDaysSince(contact.lastContacted, timezone);
-  const daysSinceCreated = getContactDaysSince(contact.createdAt, timezone);
-  if (isCheckinQuickPickEligible(circle, daysSinceContact, daysSinceCreated, contact.emptyLastContactPromptDueAt, now)) return true;
-  const reminderWindow = { 1: 30, 2: 7, 3: 0 }[circle];
+  if (![1, 2, 3, 4].includes(circle)) return false;
+  const daysSinceContact = getContactDaysSince(contact.lastContacted, timezone, now);
+  const daysSinceCreated = getContactDaysSince(contact.createdAt, timezone, now);
+  if (isCheckinQuickPickEligible(contact, circle, daysSinceContact, daysSinceCreated, contact.emptyLastContactPromptDueAt, now)) return true;
+  const reminderWindow = { 1: 30, 2: 7, 3: 0, 4: 0 }[circle];
   const birthdayDays = getDaysUntilBirthdayInTz(contact.birthday, timezone);
   if (birthdayDays !== null && birthdayDays >= 0 && birthdayDays <= reminderWindow) {
     return true;
@@ -2004,7 +3746,7 @@ function hasHomeReminder(contact, timezone, now) {
 }
 function selectSuggestionPushCandidates(priorityCohort, timezone, now = /* @__PURE__ */ new Date()) {
   const eligibleCohort = priorityCohort.filter(
-    (contact) => contact.circleLevel !== 3 || contact.elevationPhase !== "deferred"
+    (contact) => !isContactOnCooldown(contact, now) && (contact.circleLevel < 3 || contact.elevationPhase !== "deferred")
   );
   const reminderFree = eligibleCohort.filter(
     (contact) => !hasHomeReminder(contact, timezone, now)
@@ -2013,13 +3755,13 @@ function selectSuggestionPushCandidates(priorityCohort, timezone, now = /* @__PU
 }
 async function getPrioritySuggestionCohort(userId, _timezone = "UTC", now = /* @__PURE__ */ new Date()) {
   const [userContacts, eventResult, snapshotResult] = await Promise.all([
-    db.select().from(contacts).where(eq2(contacts.userId, userId)),
+    db.select().from(contacts).where(eq4(contacts.userId, userId)),
     pool.query(
       `SELECT contact_id, notif_type, sent_at
        FROM notification_log
        WHERE user_id = $1
          AND notif_type IN ('suggestion_dismissed', 'elevation')
-         AND sent_at > NOW() - INTERVAL '15 days'
+         AND sent_at > NOW() - INTERVAL '30 days'
        ORDER BY sent_at DESC`,
       [userId]
     ),
@@ -2044,8 +3786,9 @@ async function getPrioritySuggestionCohort(userId, _timezone = "UTC", now = /* @
     if (!target.has(event.contact_id)) target.set(event.contact_id, new Date(event.sent_at));
   }
   const rankedContacts = userContacts.filter((contact) => {
+    if (isContactOnCooldown(contact, now)) return false;
     const circle = contact.circleLevel;
-    if (![1, 2, 3].includes(circle)) return false;
+    if (![1, 2, 3, 4].includes(circle)) return false;
     const dismissedAt = latestDismissal.get(contact.id);
     if (dismissedAt) {
       const elapsedDays = (now.getTime() - dismissedAt.getTime()) / 864e5;
@@ -2053,7 +3796,7 @@ async function getPrioritySuggestionCohort(userId, _timezone = "UTC", now = /* @
     }
     const elevatedAt = latestElevation.get(contact.id);
     const elevationAgeHours = elevatedAt ? (now.getTime() - elevatedAt.getTime()) / 36e5 : null;
-    return circle !== 3 || elevationPhaseForAge(circle, elevationAgeHours) !== "deferred";
+    return circle < 3 || elevationPhaseForAge(circle, elevationAgeHours) !== "deferred";
   }).map((contact) => {
     const circle = contact.circleLevel;
     const elevatedAt = latestElevation.get(contact.id);
@@ -2230,10 +3973,10 @@ async function sendSuggestionNudges(userId) {
           `[push]   \u2192 cohort: ${priorityCohort.map((contact) => contact.name).join(", ")}; push-eligible: ${pushCandidates.map((contact) => contact.name).join(", ")}; sending "${bestContact.name}" score=${bestContact.score}` + (usingReminderFallback ? " (all priority contacts are quick-picks; daily suggestion retained)" : "")
         );
         const nudgeTemplates = [
-          { title: (n) => `Time to reach out to ${n}`, body: () => "Open the app to see what to say." },
-          { title: (n) => `${n} is due for a check-in`, body: (n) => `It's been a while since you connected with ${n} \u2014 open Bridges for a suggestion.` },
-          { title: () => "A friendly nudge", body: (n) => `Thinking of ${n}? Open Bridges for a quick way to reach out.` },
-          { title: (n) => `Say hi to ${n}`, body: () => "Open Bridges for a suggestion on what to say." }
+          { title: (n) => `Reach out to ${n}`, body: () => "Open the app to see what to say." },
+          { title: (n) => `Reach out to ${n}`, body: (n) => `It's been a while since you connected with ${n} \u2014 open Bridges for a suggestion.` },
+          { title: (n) => `Reach out to ${n}`, body: (n) => `Thinking of ${n}? Open Bridges for a quick way to reach out.` },
+          { title: (n) => `Reach out to ${n}`, body: () => "Open Bridges for a suggestion on what to say." }
         ];
         const dayKey = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
         let hash = 0;
@@ -2336,7 +4079,7 @@ function getResend() {
 async function sendPasswordResetEmail(to, resetUrl) {
   const resend = getResend();
   const { error } = await resend.emails.send({
-    from: "Bridges <onboarding@resend.dev>",
+    from: "Bridges <noreply@buildmybridges.com>",
     to,
     subject: "Reset your Bridges password",
     html: `<!DOCTYPE html>
@@ -2411,7 +4154,7 @@ async function sendHangoutCalendarInvite(to, contactName, hangoutTitle, timeLabe
   const safeLocationLabel = cleanLocationLabel ? escapeHtml(cleanLocationLabel) : null;
   const locationRow = safeLocationLabel ? `<tr><td style="padding:4px 0;font-size:13px;color:#9B93B8">Where</td><td style="padding:4px 0 4px 16px;font-size:14px;font-weight:600;color:#F0ECF8">${safeLocationLabel}</td></tr>` : "";
   const { error } = await resend.emails.send({
-    from: "Bridges <onboarding@resend.dev>",
+    from: "Bridges <noreply@buildmybridges.com>",
     to,
     subject: `You're invited: ${cleanHangoutTitle}`,
     html: `<!DOCTYPE html>
@@ -2478,31 +4221,6 @@ async function sendHangoutCalendarInvite(to, contactName, hangoutTitle, timeLabe
   }
 }
 
-// shared/checkin-policy.ts
-function randomInclusive(min, max, random = Math.random) {
-  return Math.floor(random() * (max - min + 1)) + min;
-}
-function emptyContactPromptDueAt(circleLevel, now = /* @__PURE__ */ new Date(), random = Math.random) {
-  const result = new Date(now);
-  const days = circleLevel === 3 ? randomInclusive(14, 30, random) : 7;
-  result.setDate(result.getDate() + days);
-  return result;
-}
-function normalizeLastContacted(value) {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-function promptDueAfterContactUpdate(params) {
-  if (params.nextLastContacted) return null;
-  if (params.previousLastContacted || params.previousCircleLevel !== params.nextCircleLevel) {
-    return emptyContactPromptDueAt(
-      params.nextCircleLevel,
-      params.now,
-      params.random
-    );
-  }
-  return params.previousDueAt;
-}
-
 // server/routes.ts
 import * as chrono from "chrono-node";
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -2520,7 +4238,7 @@ function requireAuth(req, res, next) {
 function bad(res, message) {
   return res.status(400).json({ message });
 }
-var VALID_CIRCLE_LEVELS = [1, 2, 3];
+var VALID_CIRCLE_LEVELS = [1, 2, 3, 4];
 var VALID_HANGOUT_STATUSES = ["draft", "active", "finalized"];
 var MAX_PHOTO_CHARS = 7 * 1024 * 1024;
 var lastManualSyncAt = 0;
@@ -2560,33 +4278,6 @@ function generateShareCode() {
     code += chars[Math.floor(Math.random() * chars.length)];
   }
   return code;
-}
-function generateVoterTokens(inviteeNames) {
-  const tokens = {};
-  for (const name of inviteeNames) {
-    const key = name.toLowerCase().trim();
-    if (!key || tokens[key]) continue;
-    tokens[key] = crypto.randomBytes(24).toString("hex");
-  }
-  return tokens;
-}
-async function ensureVoterTokens(plan) {
-  const inviteeNames = plan.inviteeNames || [];
-  const existing = plan.voterTokens || {};
-  const merged = { ...existing };
-  let changed = false;
-  for (const name of inviteeNames) {
-    const key = name.toLowerCase().trim();
-    if (!key) continue;
-    if (!merged[key]) {
-      merged[key] = crypto.randomBytes(24).toString("hex");
-      changed = true;
-    }
-  }
-  if (changed) {
-    await storage.updateHangoutPlan(plan.id, { voterTokens: merged });
-  }
-  return merged;
 }
 function computeBordaScores(options, votes) {
   const groupSizeByType = /* @__PURE__ */ new Map();
@@ -2725,7 +4416,7 @@ function generateIcs(title, timeLabel, locationLabel) {
     "END:VCALENDAR"
   ].filter(Boolean).join("\r\n");
 }
-var authRateLimiter = rateLimit({
+var authRateLimiter = rateLimit2({
   windowMs: 15 * 60 * 1e3,
   max: 10,
   standardHeaders: true,
@@ -2733,21 +4424,21 @@ var authRateLimiter = rateLimit({
   message: { message: "Too many attempts, please try again later" },
   skipSuccessfulRequests: false
 });
-var registerRateLimiter = rateLimit({
+var registerRateLimiter = rateLimit2({
   windowMs: 60 * 60 * 1e3,
   max: 5,
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Too many registration attempts, please try again later" }
 });
-var voteRateLimiter = rateLimit({
+var voteRateLimiter = rateLimit2({
   windowMs: 15 * 60 * 1e3,
   max: 20,
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: "Too many voting attempts, please try again later" }
 });
-var emailInviteRateLimiter = rateLimit({
+var emailInviteRateLimiter = rateLimit2({
   windowMs: 24 * 60 * 60 * 1e3,
   max: 10,
   standardHeaders: true,
@@ -2785,6 +4476,7 @@ async function registerRoutes(app2) {
       }
     })
   );
+  registerPublicHangouts(app2, async (id) => (await storage.getUser(id))?.email);
   const DISPOSABLE_DOMAINS = /* @__PURE__ */ new Set([
     "mailinator.com",
     "guerrillamail.com",
@@ -3216,8 +4908,8 @@ async function registerRoutes(app2) {
       if (!email || !password) {
         return res.status(400).json({ message: "Email and password are required" });
       }
-      if (password.length < 6) {
-        return res.status(400).json({ message: "Password must be at least 6 characters" });
+      if (typeof password !== "string" || password.length < 8) {
+        return res.status(400).json({ message: "Password must be at least 8 characters" });
       }
       const emailDomain = email.toLowerCase().trim().split("@")[1] ?? "";
       if (DISPOSABLE_DOMAINS.has(emailDomain)) {
@@ -3433,6 +5125,7 @@ async function registerRoutes(app2) {
   app2.delete("/api/auth/account", requireAuth, async (req, res) => {
     try {
       const userId = req.session.userId;
+      await deletePublicHangoutsAccount(userId);
       await storage.deleteUser(userId);
       req.session.destroy(() => {
         res.json({ success: true });
@@ -3477,9 +5170,10 @@ async function registerRoutes(app2) {
             const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
             const expiresAt = new Date(Date.now() + 15 * 60 * 1e3);
             await storage.createPasswordResetToken(user.id, tokenHash, expiresAt);
-            const baseUrl = process.env.APP_BASE_URL || (process.env.EXPO_PUBLIC_DOMAIN ? `https://${process.env.EXPO_PUBLIC_DOMAIN.replace(/:\d+$/, "")}` : null) || "https://buildmybridges.com";
-            const resetUrl = `${baseUrl}/reset-password?token=${rawToken}`;
-            await sendPasswordResetEmail(user.email, resetUrl);
+            const baseUrl = process.env.APP_BASE_URL || "https://circles-by-bridges.replit.app";
+            const resetUrl = new URL("/reset-password", baseUrl);
+            resetUrl.searchParams.set("token", rawToken);
+            await sendPasswordResetEmail(user.email, resetUrl.toString());
           } catch (emailErr) {
             console.error("[forgot-password] Async token/email error:", emailErr);
           }
@@ -3498,8 +5192,8 @@ async function registerRoutes(app2) {
       if (!token || typeof token !== "string") {
         return res.status(400).json({ message: "Invalid or missing token" });
       }
-      if (!newPassword || typeof newPassword !== "string" || newPassword.length < 6) {
-        return res.status(400).json({ message: "Password must be at least 6 characters" });
+      if (!newPassword || typeof newPassword !== "string" || newPassword.length < 8) {
+        return res.status(400).json({ message: "Password must be at least 8 characters" });
       }
       const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
       const tokenRecord = await storage.getPasswordResetTokenByHash(tokenHash);
@@ -3528,8 +5222,8 @@ async function registerRoutes(app2) {
       if (!currentPassword || typeof currentPassword !== "string") {
         return bad(res, "Current password is required");
       }
-      if (!newPassword || typeof newPassword !== "string" || newPassword.length < 6) {
-        return bad(res, "New password must be at least 6 characters");
+      if (!newPassword || typeof newPassword !== "string" || newPassword.length < 8) {
+        return bad(res, "New password must be at least 8 characters");
       }
       const user = await storage.getUser(req.session.userId);
       if (!user) {
@@ -3596,7 +5290,7 @@ async function registerRoutes(app2) {
            INNER JOIN contacts c ON c.id = nl.contact_id AND c.user_id = nl.user_id
            WHERE nl.user_id = $1
              AND nl.notif_type = 'suggestion_dismissed'
-             AND nl.sent_at > NOW() - INTERVAL '15 days'
+             AND nl.sent_at > NOW() - INTERVAL '30 days'
            GROUP BY nl.contact_id, c.circle_level`,
           [userId]
         ),
@@ -3606,7 +5300,7 @@ async function registerRoutes(app2) {
            INNER JOIN contacts c ON c.id = nl.contact_id AND c.user_id = nl.user_id
            WHERE nl.user_id = $1
              AND nl.notif_type = 'elevation'
-             AND nl.sent_at > NOW() - INTERVAL '8 days'
+             AND nl.sent_at > NOW() - INTERVAL '9 days'
            GROUP BY nl.contact_id, c.circle_level`,
           [userId]
         )
@@ -3614,24 +5308,24 @@ async function registerRoutes(app2) {
       const now = Date.now();
       const dismissedContactIds = dismissalResult.rows.filter((row) => {
         const circle = row.circle_level;
-        if (![1, 2, 3].includes(circle)) return false;
+        if (![1, 2, 3, 4].includes(circle)) return false;
         const ageMs = now - new Date(row.dismissed_at).getTime();
         return ageMs < CIRCLE_COOLDOWN_DAYS[circle] * 864e5;
       }).map((row) => row.contact_id);
       const pendingElevationContactIds = elevationResult.rows.filter((row) => {
         const circle = row.circle_level;
-        if (![1, 2, 3].includes(circle)) return false;
+        if (![1, 2, 3, 4].includes(circle)) return false;
         return now - new Date(row.elevated_at).getTime() < ELEVATION_LIFETIME_HOURS[circle] * 36e5;
       }).map((row) => row.contact_id);
       const deferredElevationContactIds = elevationResult.rows.filter((row) => {
         const circle = row.circle_level;
-        if (![1, 2, 3].includes(circle)) return false;
+        if (![1, 2, 3, 4].includes(circle)) return false;
         const ageHours = (now - new Date(row.elevated_at).getTime()) / 36e5;
-        return circle === 3 && elevationPhaseForAge(circle, ageHours) === "deferred";
+        return circle >= 3 && elevationPhaseForAge(circle, ageHours) === "deferred";
       }).map((row) => row.contact_id);
       const dueElevationContactIds = elevationResult.rows.filter((row) => {
         const circle = row.circle_level;
-        if (![1, 2, 3].includes(circle)) return false;
+        if (![1, 2, 3, 4].includes(circle)) return false;
         const ageHours = (now - new Date(row.elevated_at).getTime()) / 36e5;
         return elevationPhaseForAge(circle, ageHours) === "due";
       }).map((row) => row.contact_id);
@@ -3805,7 +5499,7 @@ async function registerRoutes(app2) {
   app2.get("/api/contacts", requireAuth, async (req, res) => {
     try {
       const contacts2 = await storage.getContactsByUserId(req.session.userId);
-      res.json(contacts2);
+      res.json(visibleContactsForClient(contacts2, req.get("X-Bridges-Client")));
     } catch (err) {
       console.error("Error fetching contacts:", err);
       res.status(500).json({ message: "Failed to fetch contacts" });
@@ -3833,11 +5527,13 @@ async function registerRoutes(app2) {
       res.status(500).json({ message: "Failed to reorder contacts" });
     }
   });
+  registerContactRefreshRoutes(app2, requireAuth);
+  registerReachOutReminderRoutes(app2, requireAuth);
   app2.get("/api/contacts/:id", requireAuth, async (req, res) => {
     try {
       const { id } = req.params;
       const contact = await storage.getContact(id);
-      if (!contact || contact.userId !== req.session.userId) {
+      if (!contact || contact.userId !== req.session.userId || contact.circleLevel === 4 && req.get("X-Bridges-Client") !== "2") {
         return res.status(404).json({ message: "Contact not found" });
       }
       res.json(contact);
@@ -3846,6 +5542,38 @@ async function registerRoutes(app2) {
       res.status(500).json({ message: "Failed to fetch contact" });
     }
   });
+  app2.post("/api/contacts/move-circles", requireAuth, async (req, res) => {
+    const moves = req.body?.moves;
+    if (!Array.isArray(moves) || !moves.length || moves.length > 150 || moves.some((move) => !move || typeof move.contactId !== "string" || !Number.isInteger(move.circleLevel) || !VALID_CIRCLE_LEVELS.includes(move.circleLevel))) {
+      return bad(res, "Provide valid contact destinations.");
+    }
+    try {
+      const contacts2 = await storage.moveContacts(req.session.userId, moves);
+      return res.json(visibleContactsForClient(contacts2, req.get("X-Bridges-Client")));
+    } catch (error) {
+      if (error instanceof CircleMoveValidationError) return res.status(409).json({ message: error.message });
+      console.error("Circle moves failed:", error);
+      return res.status(500).json({ message: "Could not move contacts. No moves were saved." });
+    }
+  });
+  const setContactCooldown = async (req, res, active) => {
+    try {
+      const id = String(req.params.id);
+      const existing = await storage.getContact(id);
+      if (!existing || existing.userId !== req.session.userId) {
+        return res.status(404).json({ message: "Contact not found" });
+      }
+      const contact = await storage.updateContact(id, {
+        notificationsCooldownUntil: active ? new Date(Date.now() + 30 * 864e5) : null
+      });
+      return res.json(contact);
+    } catch (error) {
+      console.error("Contact cooldown failed:", error);
+      return res.status(500).json({ message: "Could not update cooldown" });
+    }
+  };
+  app2.post("/api/contacts/:id/cooldown", requireAuth, (req, res) => setContactCooldown(req, res, true));
+  app2.delete("/api/contacts/:id/cooldown", requireAuth, (req, res) => setContactCooldown(req, res, false));
   app2.post("/api/contacts", requireAuth, async (req, res) => {
     try {
       const body = req.body;
@@ -3855,10 +5583,10 @@ async function registerRoutes(app2) {
       }
       const level = Number(circleLevel);
       if (!VALID_CIRCLE_LEVELS.includes(level)) {
-        return bad(res, "circleLevel must be 1, 2, or 3");
+        return bad(res, "circleLevel must be 1, 2, 3, or 4");
       }
       const safe = pickContactFields(body);
-      const normalizedLastContacted = normalizeLastContacted(safe.lastContacted);
+      const normalizedLastContacted = initialLastContacted(level, safe.lastContacted);
       const avatarColor = typeof body.avatarColor === "string" && body.avatarColor ? body.avatarColor : "#9B7DFF";
       const contact = await storage.createContact({
         ...safe,
@@ -3866,9 +5594,8 @@ async function registerRoutes(app2) {
         circleLevel: level,
         userId: req.session.userId,
         avatarColor,
-        // Unknown means unknown: do not invent contact history. The persisted,
-        // server-authored due date keeps empty-contact prompts stable across
-        // devices and offline client restarts.
+        // Sample starting history once at creation, including imports, so new
+        // contacts do not enter the missing-last-contact-date prompt flow.
         lastContacted: normalizedLastContacted,
         emptyLastContactPromptDueAt: normalizedLastContacted ? null : emptyContactPromptDueAt(level),
         lastHangout: (() => {
@@ -3881,6 +5608,7 @@ async function registerRoutes(app2) {
       });
       res.status(201).json(contact);
     } catch (err) {
+      if (err instanceof CircleMoveValidationError) return res.status(409).json({ message: err.message });
       console.error("Error creating contact:", err);
       res.status(500).json({ message: "Failed to create contact" });
     }
@@ -3901,7 +5629,7 @@ async function registerRoutes(app2) {
       }
       const normalizedLevel = Number(body.circleLevel);
       if (!VALID_CIRCLE_LEVELS.includes(normalizedLevel)) {
-        return bad(res, "circleLevel must be 1, 2, or 3");
+        return bad(res, "circleLevel must be 1, 2, 3, or 4");
       }
       const safe = pickContactFields(body);
       safe.name = body.name.trim();
@@ -3920,6 +5648,7 @@ async function registerRoutes(app2) {
       const contact = await storage.updateContact(id, safe);
       res.json(contact);
     } catch (err) {
+      if (err instanceof CircleMoveValidationError) return res.status(409).json({ message: err.message });
       console.error("Error updating contact:", err);
       res.status(500).json({ message: "Failed to update contact" });
     }
@@ -4036,6 +5765,7 @@ async function registerRoutes(app2) {
           const scored = computeBordaScores(options, votes);
           return {
             ...plan,
+            voterTokens: void 0,
             options: scored,
             bestRecommendation: computeBestRecommendation(scored, votes, plan.includePlusOne)
           };
@@ -4057,16 +5787,11 @@ async function registerRoutes(app2) {
       const options = await storage.getOptionsByPlanId(plan.id);
       const votes = await storage.getVotesByPlanId(plan.id);
       const scored = computeBordaScores(options, votes);
-      const voterTokens = await ensureVoterTokens(plan);
-      const voterLinks = (plan.inviteeNames || []).map((name) => {
-        const key = name.toLowerCase().trim();
-        return { name, token: voterTokens[key] };
-      });
       res.json({
         ...plan,
+        voterTokens: void 0,
         options: scored,
-        bestRecommendation: computeBestRecommendation(scored, votes, plan.includePlusOne),
-        voterLinks
+        bestRecommendation: computeBestRecommendation(scored, votes, plan.includePlusOne)
       });
     } catch (err) {
       console.error("Error fetching hangout:", err);
@@ -4075,12 +5800,15 @@ async function registerRoutes(app2) {
   });
   app2.post("/api/hangouts", requireAuth, async (req, res) => {
     try {
-      const { title, description, inviteeNames, options, surveyMode, fixedActivity, deadline, includePlusOne } = req.body;
+      const { title, description, inviteeNames, options, surveyMode, fixedActivity, deadline, includePlusOne, voteLimit } = req.body;
       if (!title || typeof title !== "string" || !title.trim()) {
         return bad(res, "Title is required");
       }
-      if (!Array.isArray(inviteeNames) || inviteeNames.length === 0) {
-        return bad(res, "At least one invitee is required");
+      if (inviteeNames !== void 0 && (!Array.isArray(inviteeNames) || inviteeNames.some((name) => typeof name !== "string"))) {
+        return bad(res, "Invitees must be an array of names");
+      }
+      if (voteLimit !== void 0 && voteLimit !== null && (typeof voteLimit !== "number" || !Number.isSafeInteger(voteLimit) || voteLimit < 1 || voteLimit > 100)) {
+        return bad(res, "Voting limit must be a whole number between 1 and 100");
       }
       if (!Array.isArray(options) || !options.some((o) => o.questionType === "time")) {
         return bad(res, "At least one time option is required");
@@ -4104,7 +5832,7 @@ async function registerRoutes(app2) {
         status: "active",
         shareCode,
         inviteeNames: inviteeNames || [],
-        voterTokens: generateVoterTokens(inviteeNames || []),
+        voteLimit: voteLimit ?? null,
         surveyMode: surveyMode || "standard",
         fixedActivity: fixedActivity || null,
         deadline: deadline || null,
@@ -4124,7 +5852,7 @@ async function registerRoutes(app2) {
           createdOptions.push({ ...option, bordaScore: 0, voteCount: 0, votes: [] });
         }
       }
-      res.status(201).json({ ...plan, options: createdOptions });
+      res.status(201).json({ ...plan, voterTokens: void 0, options: createdOptions });
     } catch (err) {
       console.error("Error creating hangout:", err);
       res.status(500).json({ message: "Failed to create hangout" });
@@ -4137,7 +5865,7 @@ async function registerRoutes(app2) {
       if (!existing || existing.userId !== req.session.userId) {
         return res.status(404).json({ message: "Hangout not found" });
       }
-      const { title, description, status, finalizedOptionId, finalizedTimeOptionId, inviteeNames } = req.body;
+      const { title, description, status, finalizedOptionId, finalizedTimeOptionId, inviteeNames, voteLimit } = req.body;
       if (title !== void 0 && (typeof title !== "string" || !title.trim())) {
         return bad(res, "Title must be a non-empty string");
       }
@@ -4147,6 +5875,9 @@ async function registerRoutes(app2) {
       if (inviteeNames !== void 0 && !Array.isArray(inviteeNames)) {
         return bad(res, "inviteeNames must be an array");
       }
+      if (voteLimit !== void 0 && voteLimit !== null && (typeof voteLimit !== "number" || !Number.isSafeInteger(voteLimit) || voteLimit < 1 || voteLimit > 100)) {
+        return bad(res, "Voting limit must be a whole number between 1 and 100");
+      }
       const updateData = {};
       if (title !== void 0) updateData.title = title.trim();
       if (description !== void 0) updateData.description = description;
@@ -4155,15 +5886,8 @@ async function registerRoutes(app2) {
       if (finalizedTimeOptionId !== void 0) updateData.finalizedTimeOptionId = finalizedTimeOptionId;
       if (inviteeNames !== void 0) {
         updateData.inviteeNames = inviteeNames;
-        const existingTokens = existing.voterTokens || {};
-        const merged = {};
-        for (const name of inviteeNames) {
-          const key = name.toLowerCase().trim();
-          if (!key) continue;
-          merged[key] = existingTokens[key] || crypto.randomBytes(24).toString("hex");
-        }
-        updateData.voterTokens = merged;
       }
+      if (voteLimit !== void 0) updateData.voteLimit = voteLimit;
       if (updateData.status === "finalized") {
         const existingOptions = await storage.getOptionsByPlanId(id);
         const hasActivityOptions = existingOptions.some((o) => o.questionType === "activity");
@@ -4182,6 +5906,7 @@ async function registerRoutes(app2) {
       const scored = computeBordaScores(options, votes);
       res.json({
         ...plan,
+        voterTokens: void 0,
         options: scored,
         bestRecommendation: computeBestRecommendation(scored, votes, plan.includePlusOne)
       });
@@ -4394,7 +6119,7 @@ async function registerRoutes(app2) {
   });
   app2.get("/api/vote/:shareCode", async (req, res) => {
     try {
-      const plan = await storage.getHangoutPlanByShareCode(req.params.shareCode);
+      const plan = await storage.getHangoutPlanByShareCode(String(req.params.shareCode));
       if (!plan) {
         return res.status(404).json({ message: "Hangout not found" });
       }
@@ -4429,18 +6154,6 @@ async function registerRoutes(app2) {
           dateTime: opt.dateTime
         }));
       }
-      const voterTokens = await ensureVoterTokens(plan);
-      const rawToken = req.query.token;
-      let resolvedVoterName = null;
-      if (typeof rawToken === "string" && rawToken) {
-        const match = Object.entries(voterTokens).find(([, t]) => t === rawToken);
-        if (match) {
-          const key = match[0];
-          resolvedVoterName = (plan.inviteeNames || []).find(
-            (n) => n.toLowerCase().trim() === key
-          ) || null;
-        }
-      }
       res.json({
         title: plan.title,
         description: plan.description,
@@ -4453,8 +6166,7 @@ async function registerRoutes(app2) {
         includePlusOne: plan.includePlusOne,
         options: publicOptions,
         bestRecommendation,
-        resolvedVoterName,
-        requiresToken: (plan.inviteeNames || []).length > 0
+        voteLimit: plan.voteLimit
       });
     } catch (err) {
       console.error("Error fetching vote page:", err);
@@ -4463,7 +6175,7 @@ async function registerRoutes(app2) {
   });
   app2.post("/api/vote/:shareCode", voteRateLimiter, async (req, res) => {
     try {
-      const plan = await storage.getHangoutPlanByShareCode(req.params.shareCode);
+      const plan = await storage.getHangoutPlanByShareCode(String(req.params.shareCode));
       if (!plan) {
         return res.status(404).json({ message: "Hangout not found" });
       }
@@ -4492,7 +6204,6 @@ async function registerRoutes(app2) {
         return bad(res, "Voter name is required");
       }
       const voterName = rawVoterName.trim();
-      const rawVoterToken = req.body.voterToken;
       if (!votes || !Array.isArray(votes) || votes.length === 0) {
         return bad(res, "Votes must be a non-empty array");
       }
@@ -4513,31 +6224,6 @@ async function registerRoutes(app2) {
           return res.status(400).json({ message: "Voting has closed for this survey" });
         }
       }
-      const inviteeNames = plan.inviteeNames ?? [];
-      const voterTokens = await ensureVoterTokens(plan);
-      const requestedKey = voterName.toLowerCase().trim();
-      const isKnownInviteeName = inviteeNames.some(
-        (n) => n.toLowerCase().trim() === requestedKey
-      );
-      let canonicalVoterName;
-      let isGuest = false;
-      if (isKnownInviteeName) {
-        const expectedToken = voterTokens[requestedKey];
-        const providedToken = typeof rawVoterToken === "string" ? rawVoterToken : "";
-        if (!expectedToken || !providedToken || providedToken !== expectedToken) {
-          return res.status(403).json({
-            message: "This name belongs to an invitee. Use your personalized voting link to vote as this person."
-          });
-        }
-        canonicalVoterName = inviteeNames.find(
-          (n) => n.toLowerCase().trim() === requestedKey
-        );
-      } else if (inviteeNames.length === 0) {
-        canonicalVoterName = voterName;
-      } else {
-        canonicalVoterName = voterName;
-        isGuest = true;
-      }
       const planOptions = await storage.getOptionsByPlanId(plan.id);
       const validOptionIds = new Set(planOptions.map((o) => o.id));
       for (const v of votes) {
@@ -4549,27 +6235,23 @@ async function registerRoutes(app2) {
       if (ballotError) {
         return bad(res, ballotError);
       }
-      const GUEST_VOTER_BUFFER = 3;
       const newVotes = votes.map((v) => ({
         optionId: v.optionId,
         planId: plan.id,
-        voterName: canonicalVoterName,
-        rank: v.rank ?? null,
+        voterName,
+        rank: v.rank && v.rank > 0 ? v.rank : null,
         bringsGuests: bringsGuests ?? null,
         plusOneCount: plusOneCount ?? null
       }));
       const result = await storage.replaceVotesForVoterCapped(
         plan.id,
-        canonicalVoterName,
+        voterName,
         newVotes,
-        // Pass guest enforcement context so the storage layer can re-check the
-        // count inside the locked transaction. Pass null for verified invitees
-        // (they are not subject to the guest cap).
-        isGuest || inviteeNames.length === 0 ? { isGuest, inviteeNames, guestCap: GUEST_VOTER_BUFFER } : null
+        plan.voteLimit
       );
       if (result.capped) {
         return res.status(400).json({
-          message: isGuest ? "This survey has reached its guest voting limit" : "This survey has reached its voting limit"
+          message: "This survey has reached its voting limit"
         });
       }
       res.status(201).json(result.votes);
@@ -4670,14 +6352,33 @@ async function registerRoutes(app2) {
   return httpServer;
 }
 
+// server/public-hangouts/sandbox-proxy.ts
+import { createProxyMiddleware } from "http-proxy-middleware";
+function registerSandboxProxy(app2) {
+  if (process.env.NODE_ENV === "production") return;
+  app2.use("/__v3-sandbox", createProxyMiddleware({
+    target: "http://127.0.0.1:3001",
+    changeOrigin: false,
+    xfwd: true,
+    // Express removes the mount prefix before handing requests to the proxy.
+    pathRewrite: (path4) => path4,
+    on: { error: (_err, _req, res) => {
+      if ("writeHead" in res && !res.headersSent) {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "The isolated Public Hangouts sandbox is not running." }));
+      }
+    } }
+  }));
+}
+
 // server/index.ts
 import * as fs2 from "fs";
-import * as path2 from "path";
+import * as path3 from "path";
 
 // server/seed.ts
 init_db();
 init_schema();
-import { eq as eq3 } from "drizzle-orm";
+import { eq as eq5 } from "drizzle-orm";
 import bcrypt2 from "bcryptjs";
 var AVATAR_COLORS = [
   "#FF6B8A",
@@ -4968,7 +6669,7 @@ async function seedDatabase() {
         label: "Saturday 6pm at The Terrace",
         questionType: "time"
       });
-      await db.update(hangoutPlans).set({ finalizedOptionId: opt1.id }).where(eq3(hangoutPlans.id, plan.id));
+      await db.update(hangoutPlans).set({ finalizedOptionId: opt1.id }).where(eq5(hangoutPlans.id, plan.id));
       for (const voter of ["Jamie Rivera", "Taylor Kim", "Morgan Lee"]) {
         await db.insert(hangoutVotes).values({ optionId: opt1.id, planId: plan.id, voterName: voter, rank: 1 });
       }
@@ -5025,11 +6726,11 @@ async function updateExistingContactsWithLabels() {
       const newLabels = labelMap[contact.name];
       const newHangout = hangoutMap[contact.name];
       if (newLabels && newLabels.length > 0) {
-        await db.update(contacts).set({ labels: newLabels }).where(eq3(contacts.id, contact.id));
+        await db.update(contacts).set({ labels: newLabels }).where(eq5(contacts.id, contact.id));
         updated++;
       }
       if (newHangout) {
-        await db.update(contacts).set({ lastHangout: newHangout }).where(eq3(contacts.id, contact.id));
+        await db.update(contacts).set({ lastHangout: newHangout }).where(eq5(contacts.id, contact.id));
       }
     }
     console.log(`Updated ${updated} existing contacts with labels and hangout dates`);
@@ -5079,7 +6780,7 @@ async function migrateEmptyContactPromptDueDates(pool2, production) {
 }
 
 // server/index.ts
-var app = express();
+var app = express2();
 var log = console.log;
 function setupCors(app2) {
   app2.use((req, res, next) => {
@@ -5100,7 +6801,7 @@ function setupCors(app2) {
         "Access-Control-Allow-Methods",
         "GET, POST, PUT, DELETE, OPTIONS"
       );
-      res.header("Access-Control-Allow-Headers", "Content-Type");
+      res.header("Access-Control-Allow-Headers", "Content-Type, X-Bridges-Client");
       res.header("Access-Control-Allow-Credentials", "true");
     }
     if (req.method === "OPTIONS") {
@@ -5111,7 +6812,7 @@ function setupCors(app2) {
 }
 function setupBodyParsing(app2) {
   app2.use(
-    express.json({
+    express2.json({
       limit: "2mb",
       verify: (req, _res, buf) => {
         req.rawBody = buf;
@@ -5137,18 +6838,18 @@ function enforceJsonContentType(app2) {
 function setupRequestLogging(app2) {
   app2.use((req, res, next) => {
     const start = Date.now();
-    const path3 = req.path;
+    const path4 = req.path;
     res.on("finish", () => {
-      if (!path3.startsWith("/api")) return;
+      if (!path4.startsWith("/api")) return;
       const duration = Date.now() - start;
-      log(`${req.method} ${path3} ${res.statusCode} in ${duration}ms`);
+      log(`${req.method} ${path4} ${res.statusCode} in ${duration}ms`);
     });
     next();
   });
 }
 function getAppName() {
   try {
-    const appJsonPath = path2.resolve(process.cwd(), "app.json");
+    const appJsonPath = path3.resolve(process.cwd(), "app.json");
     const appJsonContent = fs2.readFileSync(appJsonPath, "utf-8");
     const appJson = JSON.parse(appJsonContent);
     return appJson.expo?.name || "App Landing Page";
@@ -5157,7 +6858,7 @@ function getAppName() {
   }
 }
 function serveExpoManifest(platform, res) {
-  const manifestPath = path2.resolve(
+  const manifestPath = path3.resolve(
     process.cwd(),
     "static-build",
     platform,
@@ -5191,7 +6892,7 @@ function serveLandingPage({
   res.status(200).send(html);
 }
 function configureExpoAndLanding(app2) {
-  const templatePath = path2.resolve(
+  const templatePath = path3.resolve(
     process.cwd(),
     "server",
     "templates",
@@ -5200,28 +6901,28 @@ function configureExpoAndLanding(app2) {
   const landingPageTemplate = fs2.readFileSync(templatePath, "utf-8");
   const appName = getAppName();
   log("Serving static Expo files with dynamic manifest routing");
-  const voteTemplatePath = path2.resolve(
+  const voteTemplatePath = path3.resolve(
     process.cwd(),
     "server",
     "templates",
     "vote.html"
   );
   const votePageTemplate = fs2.existsSync(voteTemplatePath) ? fs2.readFileSync(voteTemplatePath, "utf-8") : null;
-  const resetPasswordTemplatePath = path2.resolve(
+  const resetPasswordTemplatePath = path3.resolve(
     process.cwd(),
     "server",
     "templates",
     "reset-password.html"
   );
   const resetPasswordTemplate = fs2.existsSync(resetPasswordTemplatePath) ? fs2.readFileSync(resetPasswordTemplatePath, "utf-8") : null;
-  const privacyPolicyTemplatePath = path2.resolve(
+  const privacyPolicyTemplatePath = path3.resolve(
     process.cwd(),
     "server",
     "templates",
     "privacy-policy.html"
   );
   const privacyPolicyTemplate = fs2.existsSync(privacyPolicyTemplatePath) ? fs2.readFileSync(privacyPolicyTemplatePath, "utf-8") : null;
-  const supportTemplatePath = path2.resolve(
+  const supportTemplatePath = path3.resolve(
     process.cwd(),
     "server",
     "templates",
@@ -5265,8 +6966,8 @@ function configureExpoAndLanding(app2) {
     }
     next();
   });
-  app2.use("/assets", express.static(path2.resolve(process.cwd(), "assets")));
-  app2.use(express.static(path2.resolve(process.cwd(), "static-build")));
+  app2.use("/assets", express2.static(path3.resolve(process.cwd(), "assets")));
+  app2.use(express2.static(path3.resolve(process.cwd(), "static-build")));
   log("Expo routing: Checking expo-platform header on / and /manifest");
 }
 function setupErrorHandler(app2) {
@@ -5356,6 +7057,14 @@ async function ensureHangoutVoterTokensColumn() {
     console.error("[startup] Failed to add voter_tokens column:", err);
   }
 }
+async function ensureHangoutVoteLimitColumn() {
+  try {
+    await pool.query(`ALTER TABLE hangout_plans ADD COLUMN IF NOT EXISTS vote_limit INTEGER`);
+  } catch (err) {
+    console.error("[startup] Failed to add vote_limit column:", err);
+    throw err;
+  }
+}
 async function ensureProviderSubColumns() {
   try {
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT`);
@@ -5386,6 +7095,7 @@ async function ensureEmptyLastContactPromptDueAtColumn() {
 }
 (async () => {
   setupCors(app);
+  registerSandboxProxy(app);
   setupBodyParsing(app);
   enforceJsonContentType(app);
   setupRequestLogging(app);
@@ -5397,9 +7107,11 @@ async function ensureEmptyLastContactPromptDueAtColumn() {
   await ensurePasswordResetTokensTable();
   await ensureHangoutInvitesSentAtColumn();
   await ensureHangoutVoterTokensColumn();
+  await ensureHangoutVoteLimitColumn();
   await ensureProviderSubColumns();
   await ensureUserCreatedAtColumn();
   await ensureEmptyLastContactPromptDueAtColumn();
+  await pool.query("ALTER TABLE contacts ADD COLUMN IF NOT EXISTS notifications_cooldown_until TIMESTAMP");
   const server = await registerRoutes(app);
   setupErrorHandler(app);
   if (process.env.NODE_ENV !== "production") {

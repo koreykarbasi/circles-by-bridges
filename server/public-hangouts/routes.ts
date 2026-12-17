@@ -79,8 +79,12 @@ export function registerPublicRoutes(app: Express, options: RouteOptions) {
   router.post("/admin/events/:id/cancel", action(req => service.cancel(uid(req), param(req, "id"), z.object({ reason: z.string().trim().min(3).max(1000) }).parse(req.body).reason)));
   router.post("/admin/events/:id/complete", action(req => service.complete(uid(req), param(req, "id"))));
   router.post("/admin/profiles/:id/suspend", action(req => service.suspend(uid(req), param(req, "id"), z.object({ suspended: z.boolean() }).parse(req.body).suspended)));
+  router.post("/admin/profiles/:id/hearts", action(req => service.adjustHearts(uid(req), param(req, "id"), z.object({ delta: z.union([z.literal(-1), z.literal(1)]), note: z.string().trim().max(500).optional() }).parse(req.body))));
   router.post("/admin/offers/:id/attendance", action(req => service.attendance(uid(req), param(req, "id"), z.object({ attendance: z.enum(["attended", "no_show", "unknown"]) }).parse(req.body).attendance)));
-  router.post("/admin/reports/:id/review", action(req => service.review(uid(req), param(req, "id"), z.object({ note: z.string().trim().min(1).max(2000) }).parse(req.body).note)));
+  router.post("/admin/reports/:id/review", action(req => {
+    const body = z.object({ note: z.string().trim().min(1).max(2000), deductHeart: z.boolean().optional().default(false) }).parse(req.body);
+    return service.review(uid(req), param(req, "id"), body.note, body.deductHeart);
+  }));
   router.post("/admin/tick", action(() => processDeliveries(service, options.transport, options.sandbox || options.previewOnly)));
   router.use((error: unknown, _req: Request, res: express.Response, _next: express.NextFunction) => {
     if (error instanceof z.ZodError) return res.status(400).json({ message: error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ") });

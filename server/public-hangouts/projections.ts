@@ -1,10 +1,15 @@
-import { ACTIVITIES, WINDOWS, type PublicHangoutsState, type MemberDashboard, type PublicOffer } from "../../shared/public-hangouts";
+import { ACTIVITIES, STARTING_HEARTS, WINDOWS, type PublicHangoutsState, type MemberDashboard, type PublicOffer } from "../../shared/public-hangouts";
 import { acceptedOffers } from "./lifecycle";
+import { memberHearts } from "./matching";
 import { ageOn } from "./time";
 
 export function memberProjection(s: PublicHangoutsState, userId: string, now: Date): MemberDashboard {
+  const profile = s.profiles[userId] || null;
+  const hearts = profile ? memberHearts(profile) : STARTING_HEARTS;
   return {
-    profile: s.profiles[userId] || null,
+    profile: profile ? { ...profile, hearts } : null,
+    hearts,
+    heartHistory: (s.heartEvents || []).filter(h => h.userId === userId).slice(-20).reverse(),
     offers: Object.values(s.offers).filter(o => o.userId === userId).map(o => offerProjection(s, o, now))
       .sort((a, b) => a.event.date.localeCompare(b.event.date)),
     blocks: s.blocks.filter(b => b.userId === userId).map(b => ({
@@ -18,8 +23,13 @@ export function offerProjection(s: PublicHangoutsState, offer: PublicOffer, now:
   const revealed = offer.status === "accepted" && ["confirmed", "completed"].includes(e.status) && e.revealAt <= now.toISOString();
   const ages = accepted.map(o => s.profiles[o.userId]).filter(Boolean).map(p => ageOn(p.birthDate, now));
   const w = WINDOWS.find(w => w.id === e.window)!;
+  const spotsRemaining = Math.max(0, e.capacity - accepted.length);
+  const waitlistIdx = offer.status === "waitlisted" ? e.backupIds.indexOf(offer.userId) : -1;
+  const existingFeedback = s.feedback.find(f => f.eventId === e.id && f.userId === offer.userId);
   return {
     id: offer.id, eventId: e.id, status: offer.status, deadline: offer.deadline,
+    spotsRemaining,
+    ...(waitlistIdx >= 0 ? { waitlistPosition: waitlistIdx + 1 } : {}),
     event: {
       title: e.title, activity: e.activity, activityName: ACTIVITIES.find(a => a.id === e.activity)!.name,
       date: e.date, window: e.window, timeWindowLabel: `${w.name} (${w.startHour}:00–${w.endHour}:00 Toronto time)`,
@@ -30,6 +40,16 @@ export function offerProjection(s: PublicHangoutsState, offer: PublicOffer, now:
       ...(e.cancellationReason ? { cancellationReason: e.cancellationReason } : {}),
     },
     canFeedback: offer.status === "accepted" && e.status === "completed",
+    ...(existingFeedback ? {
+      submittedFeedback: {
+        eventRating: existingFeedback.eventRating,
+        venueRating: existingFeedback.venueRating,
+        enjoyed: existingFeedback.enjoyed,
+        attendAgain: existingFeedback.attendAgain,
+        comment: existingFeedback.comment,
+        ...(existingFeedback.badIncident ? { badIncident: existingFeedback.badIncident } : {}),
+      },
+    } : {}),
   };
 }
 function icsText(value: string) { return value.replace(/\\/g, "\\\\").replace(/\r?\n/g, "\\n").replace(/;/g, "\\;").replace(/,/g, "\\,"); }

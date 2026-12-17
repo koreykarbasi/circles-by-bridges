@@ -15,7 +15,7 @@ import { createPublicHangoutStyles } from "./styles";
 
 type Props = { colors: ThemeColors; previewOnly?: boolean; isAdmin?: boolean };
 type Tab = "Offers" | "Upcoming" | "Past" | "Profile";
-type EditableProfile = Omit<PublicProfile, "userId" | "suspended" | "updatedAt">;
+type EditableProfile = Omit<PublicProfile, "userId" | "suspended" | "updatedAt" | "hearts">;
 type Participant = { userId: string; displayName: string };
 
 function emptyProfile(): EditableProfile {
@@ -36,6 +36,15 @@ function emptyProfile(): EditableProfile {
     emailOptIn: false,
     guidelinesAccepted: false,
     status: "active",
+    gender: undefined,
+    genderPreference: undefined,
+    industry: "",
+    relationshipStatus: undefined,
+    activityLevel: undefined,
+    educationLevel: undefined,
+    alcohol: undefined,
+    smoking: undefined,
+    personalityType: "",
   };
 }
 
@@ -50,6 +59,7 @@ export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdm
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, FeedbackDraft>>({});
+  const [eventParticipants, setEventParticipants] = useState<Record<string, Participant[]>>({});
   const [reportDrafts, setReportDrafts] = useState<Record<string, string>>({});
   const [reportedUsers, setReportedUsers] = useState<Record<string, string>>({});
 
@@ -69,6 +79,7 @@ export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdm
           userId: _userId,
           suspended: _suspended,
           updatedAt: _updatedAt,
+          hearts: _hearts,
           ...editableProfile
         } = nextDashboard.profile;
         setDraft(editableProfile);
@@ -133,6 +144,15 @@ export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdm
     emailOptIn: draft.emailOptIn,
     guidelinesAccepted: draft.guidelinesAccepted,
     status,
+    ...(draft.gender ? { gender: draft.gender } : {}),
+    ...(draft.genderPreference ? { genderPreference: draft.genderPreference } : {}),
+    ...(draft.industry?.trim() ? { industry: draft.industry.trim() } : {}),
+    ...(draft.relationshipStatus ? { relationshipStatus: draft.relationshipStatus } : {}),
+    ...(draft.activityLevel ? { activityLevel: draft.activityLevel } : {}),
+    ...(draft.educationLevel ? { educationLevel: draft.educationLevel } : {}),
+    ...(draft.alcohol ? { alcohol: draft.alcohol } : {}),
+    ...(draft.smoking ? { smoking: draft.smoking } : {}),
+    ...(draft.personalityType?.trim() ? { personalityType: draft.personalityType.trim() } : {}),
   });
 
   const saveProfile = () => {
@@ -232,14 +252,41 @@ export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdm
     }
   };
 
+  const loadParticipantsForFeedback = async (eventId: string) => {
+    try {
+      const result = await v3Request<{ participants: Participant[] }>(
+        "GET",
+        `/events/${eventId}/participants`,
+      );
+      setEventParticipants(current => ({ ...current, [eventId]: result.participants || [] }));
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "Participants are unavailable.",
+      );
+    }
+  };
+
   const submitFeedback = (offer: MemberOffer) => {
     const feedback = feedbackDrafts[offer.eventId] || {
-      enjoyed: false,
-      attendAgain: false,
+      eventRating: 3 as const,
+      venueRating: undefined,
+      attendAgain: true,
       comment: "",
+      badIncident: "",
+      participantRatings: {},
     };
     void runAction(
-      () => v3Request("POST", `/events/${offer.eventId}/feedback`, feedback),
+      () => v3Request("POST", `/events/${offer.eventId}/feedback`, {
+        eventRating: feedback.eventRating,
+        ...(feedback.venueRating ? { venueRating: feedback.venueRating } : {}),
+        enjoyed: feedback.eventRating >= 2,
+        attendAgain: feedback.attendAgain,
+        comment: feedback.comment,
+        ...(feedback.badIncident.trim() ? { badIncident: feedback.badIncident.trim() } : {}),
+        ...(Object.keys(feedback.participantRatings).length ? { participantRatings: feedback.participantRatings } : {}),
+      }),
       "Thanks for sharing feedback.",
     );
   };
@@ -301,6 +348,19 @@ export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdm
         <Text style={styles.body}>
           A small group of 5–8 age-compatible adults. No swiping, no voting. Free pilot; pay your own disclosed venue costs.
         </Text>
+        {dashboard?.profile ? (
+          <View style={styles.notice}>
+            <Text style={styles.sectionTitle}>Hearts: {dashboard.hearts ?? 3} / {catalog?.maxHearts ?? 3}</Text>
+            <Text style={styles.muted}>
+              Show up to keep your hearts and get priority for offers. Losing all 3 hearts pauses Public Hangouts access.
+            </Text>
+            {(dashboard.heartHistory || []).slice(0, 3).map(entry => (
+              <Text key={entry.id} style={styles.muted}>
+                {entry.delta > 0 ? `+${entry.delta}` : entry.delta} heart ({entry.reason.replace(/_/g, " ")}) — now {entry.heartsAfter}/3
+              </Text>
+            ))}
+          </View>
+        ) : null}
       </View>
 
       {previewOnly && (
@@ -401,20 +461,32 @@ export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdm
             styles={styles}
             saving={saving}
             feedback={feedbackDrafts[offer.eventId] || {
-              enjoyed: false,
-              attendAgain: false,
-              comment: "",
+              eventRating: offer.submittedFeedback?.eventRating ?? 3,
+              venueRating: offer.submittedFeedback?.venueRating,
+              attendAgain: offer.submittedFeedback?.attendAgain ?? true,
+              comment: offer.submittedFeedback?.comment ?? "",
+              badIncident: offer.submittedFeedback?.badIncident ?? "",
+              participantRatings: {},
             }}
+            participants={eventParticipants[offer.eventId] || []}
             reportMessage={reportDrafts[offer.eventId] || ""}
             hasReportedParticipant={Boolean(reportedUsers[offer.eventId])}
             onRespond={respondToOffer}
             onFeedbackChange={patch => setFeedbackDrafts(current => ({
               ...current,
               [offer.eventId]: {
-                ...(current[offer.eventId] || { enjoyed: false, attendAgain: false, comment: "" }),
+                ...(current[offer.eventId] || {
+                  eventRating: offer.submittedFeedback?.eventRating ?? 3,
+                  venueRating: offer.submittedFeedback?.venueRating,
+                  attendAgain: offer.submittedFeedback?.attendAgain ?? true,
+                  comment: offer.submittedFeedback?.comment ?? "",
+                  badIncident: offer.submittedFeedback?.badIncident ?? "",
+                  participantRatings: {},
+                }),
                 ...patch,
               },
             }))}
+            onLoadParticipants={() => void loadParticipantsForFeedback(offer.eventId)}
             onFeedbackSubmit={submitFeedback}
             onReportChange={message => setReportDrafts(current => ({
               ...current,

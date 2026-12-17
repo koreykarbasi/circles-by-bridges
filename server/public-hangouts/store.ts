@@ -2,7 +2,7 @@ import { Pool } from "pg";
 import type { PublicHangoutsState } from "../../shared/public-hangouts";
 
 export function emptyPublicState(): PublicHangoutsState {
-  return { profiles: {}, venues: {}, events: {}, offers: {}, feedback: [], reports: [], blocks: [], audit: [], deliveries: [], suspensions: [] };
+  return { profiles: {}, venues: {}, events: {}, offers: {}, feedback: [], reports: [], blocks: [], audit: [], deliveries: [], suspensions: [], heartEvents: [] };
 }
 export interface PublicStore {
   transact<T>(operation: (state: PublicHangoutsState) => Promise<T> | T): Promise<T>;
@@ -29,6 +29,7 @@ export class PgPublicStore implements PublicStore {
       if (!result.rows[0]) throw new Error("Public Hangouts storage has not been initialized.");
       const state = result.rows[0].document as PublicHangoutsState;
       state.suspensions ||= [];
+      state.heartEvents ||= [];
       const value = await operation(state);
       await client.query("UPDATE v3_public_state SET document=$1::jsonb, updated_at=now() WHERE id=1", [JSON.stringify(state)]);
       await client.query("COMMIT");

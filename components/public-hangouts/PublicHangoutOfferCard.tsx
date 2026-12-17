@@ -6,9 +6,12 @@ import { HangoutButton } from "./PublicHangoutControls";
 import type { PublicHangoutStyles } from "./styles";
 
 export type FeedbackDraft = {
-  enjoyed: boolean;
+  eventRating: 1 | 2 | 3;
+  venueRating?: 1 | 2 | 3;
   attendAgain: boolean;
   comment: string;
+  badIncident: string;
+  participantRatings: Record<string, 1 | 2 | 3>;
 };
 
 type Props = {
@@ -17,10 +20,12 @@ type Props = {
   styles: PublicHangoutStyles;
   saving: boolean;
   feedback: FeedbackDraft;
+  participants: { userId: string; displayName: string }[];
   reportMessage: string;
   hasReportedParticipant: boolean;
   onRespond: (offer: MemberOffer, action: "accept" | "decline" | "cancel") => void;
   onFeedbackChange: (patch: Partial<FeedbackDraft>) => void;
+  onLoadParticipants: () => void;
   onFeedbackSubmit: (offer: MemberOffer) => void;
   onReportChange: (message: string) => void;
   onReportSubmit: (eventId: string) => void;
@@ -46,10 +51,12 @@ export default function PublicHangoutOfferCard({
   styles,
   saving,
   feedback,
+  participants,
   reportMessage,
   hasReportedParticipant,
   onRespond,
   onFeedbackChange,
+  onLoadParticipants,
   onFeedbackSubmit,
   onReportChange,
   onReportSubmit,
@@ -62,6 +69,11 @@ export default function PublicHangoutOfferCard({
     <View style={styles.card}>
       <View style={styles.badgeRow}>
         <Text style={styles.badge}>{pretty(offer.status)}</Text>
+        {offer.status === "pending" && typeof offer.spotsRemaining === "number" ? (
+          <Text style={styles.tentative}>
+            {offer.spotsRemaining === 1 ? "Only 1 spot left" : `${offer.spotsRemaining} spots left`}
+          </Text>
+        ) : null}
         {offer.status === "accepted" && event.status === "offering" ? (
           <Text style={styles.tentative}>Tentative · awaiting 5</Text>
         ) : null}
@@ -74,6 +86,14 @@ export default function PublicHangoutOfferCard({
         Age-compatible group · up to {event.capacity} people · expected spend ${event.expectedSpend}
       </Text>
       {offer.deadline ? <Text style={styles.muted}>Reply by {eventDate(offer.deadline)}</Text> : null}
+
+      {offer.status === "waitlisted" ? (
+        <View style={styles.notice}>
+          <Text style={styles.body}>
+            This event is currently full{offer.waitlistPosition ? ` — you are #${offer.waitlistPosition} on the waitlist` : " — you are on the waitlist"}. If a spot opens, we will send you an invitation.
+          </Text>
+        </View>
+      ) : null}
 
       {offer.status === "pending" ? (
         <View style={styles.actions}>
@@ -142,29 +162,98 @@ export default function PublicHangoutOfferCard({
       {offer.canFeedback ? (
         <View style={styles.subCard}>
           <Text style={styles.label}>After the hangout</Text>
+          <View style={styles.field}>
+            <Text style={styles.label}>Did you enjoy the event? (1–3 stars)</Text>
+            <View style={styles.chips}>
+              {([1, 2, 3] as const).map(star => (
+                <StarChoice
+                  key={star}
+                  label={`${star} ${star === 1 ? "Star" : "Stars"}`}
+                  selected={feedback.eventRating === star}
+                  onPress={() => onFeedbackChange({ eventRating: star })}
+                  styles={styles}
+                />
+              ))}
+            </View>
+          </View>
+          <View style={styles.field}>
+            <Text style={styles.label}>How was the venue? (1–3 stars)</Text>
+            <View style={styles.chips}>
+              {([1, 2, 3] as const).map(star => (
+                <StarChoice
+                  key={star}
+                  label={`${star} ${star === 1 ? "Star" : "Stars"}`}
+                  selected={feedback.venueRating === star}
+                  onPress={() => onFeedbackChange({ venueRating: feedback.venueRating === star ? undefined : star })}
+                  styles={styles}
+                />
+              ))}
+            </View>
+          </View>
           <FeedbackToggle
-            label="I enjoyed this"
-            selected={feedback.enjoyed}
-            onPress={() => onFeedbackChange({ enjoyed: !feedback.enjoyed })}
-            styles={styles}
-          />
-          <FeedbackToggle
-            label="I would attend again"
+            label="I would attend another hangout"
             selected={feedback.attendAgain}
             onPress={() => onFeedbackChange({ attendAgain: !feedback.attendAgain })}
             styles={styles}
           />
           <View style={styles.field}>
-            <Text style={styles.label}>A note (optional)</Text>
+            <Text style={styles.label}>
+              {feedback.eventRating <= 2 ? "Please tell us how we can make this better" : "A note (optional)"}
+            </Text>
             <TextInput
-              accessibilityLabel="A note (optional)"
+              accessibilityLabel="Feedback note"
               value={feedback.comment}
               onChangeText={comment => onFeedbackChange({ comment })}
               style={styles.input}
             />
           </View>
+          {feedback.eventRating === 1 ? (
+            <View style={styles.field}>
+              <Text style={styles.label}>Did something bad happen? (private)</Text>
+              <TextInput
+                accessibilityLabel="Did something bad happen"
+                value={feedback.badIncident}
+                onChangeText={badIncident => onFeedbackChange({ badIncident })}
+                placeholder="Tell us privately so our team can review"
+                style={styles.input}
+              />
+            </View>
+          ) : null}
+          {event.revealed ? (
+            <View style={styles.field}>
+              <Text style={styles.label}>Rate compatibility with participants (private, 1–3 stars)</Text>
+              {participants.length ? participants.map(person => (
+                <View key={person.userId} style={styles.field}>
+                  <Text style={styles.muted}>{person.displayName}</Text>
+                  <View style={styles.chips}>
+                    {([1, 2, 3] as const).map(star => (
+                      <StarChoice
+                        key={star}
+                        label={`${star} ${star === 1 ? "Star" : "Stars"}`}
+                        selected={feedback.participantRatings[person.userId] === star}
+                        onPress={() => onFeedbackChange({
+                          participantRatings: {
+                            ...feedback.participantRatings,
+                            [person.userId]: star,
+                          },
+                        })}
+                        styles={styles}
+                      />
+                    ))}
+                  </View>
+                </View>
+              )) : (
+                <HangoutButton
+                  label="Load participants to rate compatibility"
+                  onPress={onLoadParticipants}
+                  colors={colors}
+                  secondary
+                />
+              )}
+            </View>
+          ) : null}
           <HangoutButton
-            label="Send feedback"
+            label={offer.submittedFeedback ? "Update feedback" : "Send feedback"}
             onPress={() => onFeedbackSubmit(offer)}
             colors={colors}
             disabled={saving}
@@ -205,6 +294,29 @@ export default function PublicHangoutOfferCard({
         </View>
       ) : null}
     </View>
+  );
+}
+
+function StarChoice({
+  label,
+  selected,
+  onPress,
+  styles,
+}: {
+  label: string;
+  selected: boolean;
+  onPress: () => void;
+  styles: PublicHangoutStyles;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="radio"
+      accessibilityState={{ selected }}
+      onPress={onPress}
+      style={[styles.choice, selected && styles.choiceSelected]}
+    >
+      <Text style={[styles.choiceText, selected && styles.choiceTextSelected]}>{label}</Text>
+    </Pressable>
   );
 }
 
