@@ -771,9 +771,9 @@ var ACTIVITIES = [
 ];
 var DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 var WINDOWS = [
-  { id: "morning", name: "Morning", startHour: 9, endHour: 12 },
-  { id: "afternoon", name: "Afternoon", startHour: 12, endHour: 17 },
-  { id: "evening", name: "Evening", startHour: 17, endHour: 22 }
+  { id: "morning", name: "Morning", detail: "9 am \u2013 12 pm", startHour: 9, endHour: 12 },
+  { id: "afternoon", name: "Afternoon", detail: "12 pm \u2013 5 pm", startHour: 12, endHour: 17 },
+  { id: "evening", name: "Evening", detail: "5 pm \u2013 10 pm", startHour: 17, endHour: 22 }
 ];
 var TIME_SLOTS = DAYS.flatMap((day, weekday2) => WINDOWS.map((w) => ({
   id: `${weekday2}-${w.id}`,
@@ -889,10 +889,10 @@ var profileSchema = z3.object({
   displayName: text2.max(60),
   birthDate: date,
   city: z3.literal("Toronto"),
-  languages: customList.refine((v) => v.length > 0, "Choose at least one language"),
-  interests: customList,
+  languages: customList.optional().default(["English"]).transform((v) => v.length > 0 ? v : ["English"]),
+  interests: customList.optional().default([]),
   socialStyle: z3.enum(["quiet", "balanced", "outgoing"]),
-  maxSpend: z3.number().finite().min(0).max(1e3),
+  maxSpend: z3.number().finite().min(0).max(1e3).optional().default(1e3),
   dietaryNeeds: list(publicCatalog.dietaryOptions),
   accessibilityNeeds: list(publicCatalog.accessibilityOptions),
   categories: list(CATEGORIES.map((c) => c.id)).refine((v) => v.length > 0, "Rank at least one activity category"),

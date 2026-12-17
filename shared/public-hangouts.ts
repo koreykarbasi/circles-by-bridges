@@ -40,13 +40,90 @@ export const ACTIVITIES = [
 ] as const;
 export const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 export const WINDOWS = [
-  { id: "morning", name: "Morning", startHour: 9, endHour: 12 },
-  { id: "afternoon", name: "Afternoon", startHour: 12, endHour: 17 },
-  { id: "evening", name: "Evening", startHour: 17, endHour: 22 },
+  { id: "morning", name: "Morning", detail: "9 am – 12 pm", startHour: 9, endHour: 12 },
+  { id: "afternoon", name: "Afternoon", detail: "12 pm – 5 pm", startHour: 12, endHour: 17 },
+  { id: "evening", name: "Evening", detail: "5 pm – 10 pm", startHour: 17, endHour: 22 },
 ] as const;
 export const TIME_SLOTS = DAYS.flatMap((day, weekday) => WINDOWS.map(w => ({
   id: `${weekday}-${w.id}`, name: `${day} ${w.name.toLowerCase()}`,
 })));
+export const WEEK_SECTIONS = [
+  { id: "early_week", name: "Beginning of the week", detail: "Mon – Tue", weekdays: [1, 2] as readonly number[] },
+  { id: "mid_week", name: "Middle of the week", detail: "Wed – Thu", weekdays: [3, 4] as readonly number[] },
+  { id: "weekend", name: "Weekends", detail: "Fri – Sun", weekdays: [5, 6, 0] as readonly number[] },
+] as const;
+export type WeekSectionId = typeof WEEK_SECTIONS[number]["id"];
+export interface TimeWindowRanking {
+  sectionOrder: WeekSectionId[];
+  windowOrderBySection: Record<WeekSectionId, TimeWindow[]>;
+}
+export const DEFAULT_TIME_WINDOW_RANKING: TimeWindowRanking = {
+  sectionOrder: ["weekend", "mid_week", "early_week"],
+  windowOrderBySection: {
+    weekend: ["afternoon", "evening", "morning"],
+    mid_week: ["evening", "afternoon", "morning"],
+    early_week: ["evening", "afternoon", "morning"],
+  },
+};
+export function flattenTimeWindowRanking(ranking: TimeWindowRanking): string[] {
+  const slots: string[] = [];
+  const seen = new Set<string>();
+  for (const sectionId of ranking.sectionOrder) {
+    const section = WEEK_SECTIONS.find(s => s.id === sectionId);
+    if (!section) continue;
+    const windows = ranking.windowOrderBySection[sectionId] || [];
+    for (const windowId of windows) {
+      for (const weekday of section.weekdays) {
+        const slotId = `${weekday}-${windowId}`;
+        if (!seen.has(slotId)) {
+          seen.add(slotId);
+          slots.push(slotId);
+        }
+      }
+    }
+  }
+  return slots;
+}
+export function hydrateTimeWindowRanking(timeSlots: string[]): TimeWindowRanking {
+  const indexBySlot = new Map<string, number>();
+  timeSlots.forEach((slot, index) => {
+    if (!indexBySlot.has(slot)) indexBySlot.set(slot, index);
+  });
+
+  const sectionEntries: { id: WeekSectionId; bestIndex: number }[] = [];
+  const windowOrderBySection: Record<WeekSectionId, TimeWindow[]> = {
+    early_week: [],
+    mid_week: [],
+    weekend: [],
+  };
+
+  for (const section of WEEK_SECTIONS) {
+    const windowEntries: { id: TimeWindow; bestIndex: number }[] = [];
+    let sectionBest = Infinity;
+    for (const w of WINDOWS) {
+      let windowBest = Infinity;
+      for (const weekday of section.weekdays) {
+        const idx = indexBySlot.get(`${weekday}-${w.id}`);
+        if (idx !== undefined && idx < windowBest) windowBest = idx;
+      }
+      if (windowBest < Infinity) {
+        windowEntries.push({ id: w.id, bestIndex: windowBest });
+        if (windowBest < sectionBest) sectionBest = windowBest;
+      }
+    }
+    windowEntries.sort((a, b) => a.bestIndex - b.bestIndex);
+    windowOrderBySection[section.id] = windowEntries.map(entry => entry.id);
+    if (sectionBest < Infinity) {
+      sectionEntries.push({ id: section.id, bestIndex: sectionBest });
+    }
+  }
+
+  sectionEntries.sort((a, b) => a.bestIndex - b.bestIndex);
+  return {
+    sectionOrder: sectionEntries.map(entry => entry.id),
+    windowOrderBySection,
+  };
+}
 export type CategoryId = typeof CATEGORIES[number]["id"];
 export type ActivityId = typeof ACTIVITIES[number]["id"];
 export type TimeWindow = typeof WINDOWS[number]["id"];

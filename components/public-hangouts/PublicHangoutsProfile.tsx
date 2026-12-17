@@ -2,12 +2,12 @@ import React, { useState } from "react";
 import { Text, TextInput, View } from "react-native";
 import type { ThemeColors } from "@/constants/colors";
 import type { MemberDashboard, PublicCatalog, PublicProfile } from "@/lib/public-hangouts-api";
-import { HangoutButton, PreferenceChoice, SmallButton } from "./PublicHangoutControls";
+import { HangoutButton, PreferenceChoice } from "./PublicHangoutControls";
+import DraggableRankList, { type RankOption } from "./DraggableRankList";
+import TimeWindowRanker from "./TimeWindowRanker";
 import type { PublicHangoutStyles } from "./styles";
 
 type EditableProfile = Omit<PublicProfile, "userId" | "suspended" | "updatedAt" | "hearts">;
-type RankedField = "categories" | "regions" | "timeSlots";
-type Option = { id: string; label: string; detail?: string };
 
 type Props = {
   colors: ThemeColors;
@@ -18,6 +18,7 @@ type Props = {
   hasProfile: boolean;
   saving: boolean;
   onChange: (field: keyof EditableProfile, value: EditableProfile[keyof EditableProfile]) => void;
+  onDragStateChange?: (dragging: boolean) => void;
   onSave: () => void;
   onPause: () => void;
   onResume: () => void;
@@ -63,83 +64,6 @@ function ProfileInput({
   );
 }
 
-function RankedPreferences({
-  title,
-  field,
-  options,
-  selected,
-  detail,
-  colors,
-  styles,
-  onToggle,
-  onMove,
-}: {
-  title: string;
-  field: RankedField;
-  options: Option[];
-  selected: string[];
-  detail: string;
-  colors: ThemeColors;
-  styles: PublicHangoutStyles;
-  onToggle: (field: RankedField, id: string) => void;
-  onMove: (field: RankedField, index: number, direction: -1 | 1) => void;
-}) {
-  const includedOptions = selected
-    .map(id => options.find(option => option.id === id))
-    .filter((option): option is Option => Boolean(option));
-  const excludedOptions = options.filter(option => !selected.includes(option.id));
-
-  return (
-    <View style={styles.preferenceSection}>
-      <Text style={styles.sectionTitle}>{title}</Text>
-      <Text style={styles.muted}>{detail}</Text>
-      <Text style={styles.muted}>Rank is a preference, not hard unavailability.</Text>
-      {includedOptions.length ? includedOptions.map((option, index) => (
-        <View key={option.id} style={styles.rankRow}>
-          <View style={styles.rankCopy}>
-            <Text style={styles.rankLabel}>{index + 1}. {option.label}</Text>
-            {option.detail ? <Text style={styles.muted}>{option.detail}</Text> : null}
-          </View>
-          <View style={styles.rankControls}>
-            <SmallButton
-              label="Up"
-              onPress={() => onMove(field, index, -1)}
-              colors={colors}
-              disabled={index === 0}
-            />
-            <SmallButton
-              label="Down"
-              onPress={() => onMove(field, index, 1)}
-              colors={colors}
-              disabled={index === includedOptions.length - 1}
-            />
-            <SmallButton label="Exclude" onPress={() => onToggle(field, option.id)} colors={colors} />
-          </View>
-        </View>
-      )) : (
-        <View style={styles.emptyInline}>
-          <Text style={styles.muted}>No choices included yet.</Text>
-        </View>
-      )}
-      <View style={styles.excludedGroup}>
-        <Text style={styles.label}>Excluded choices ({excludedOptions.length})</Text>
-        <View style={styles.chips}>
-          {excludedOptions.map(option => (
-            <HangoutButton
-              key={option.id}
-              label={`Include ${option.label}`}
-              onPress={() => onToggle(field, option.id)}
-              colors={colors}
-              secondary
-            />
-          ))}
-          {!excludedOptions.length ? <Text style={styles.muted}>All choices are included.</Text> : null}
-        </View>
-      </View>
-    </View>
-  );
-}
-
 export default function PublicHangoutsProfile({
   colors,
   styles,
@@ -149,6 +73,7 @@ export default function PublicHangoutsProfile({
   hasProfile,
   saving,
   onChange,
+  onDragStateChange,
   onSave,
   onPause,
   onResume,
@@ -165,31 +90,14 @@ export default function PublicHangoutsProfile({
       ? current.filter(item => item !== value)
       : [...current, value]);
   };
-  const toggleRank = (field: RankedField, id: string) => {
-    const current = profile[field];
-    set(field, current.includes(id)
-      ? current.filter(value => value !== id)
-      : [...current, id]);
-  };
-  const moveRank = (field: RankedField, index: number, direction: -1 | 1) => {
-    const next = [...profile[field]];
-    const destination = index + direction;
-    if (destination < 0 || destination >= next.length) return;
-    [next[index], next[destination]] = [next[destination], next[index]];
-    set(field, next);
-  };
-  const categories: Option[] = (catalog?.categories || []).map(category => ({
+  const categories: RankOption[] = (catalog?.categories || []).map(category => ({
     id: category.id,
     label: category.name,
     detail: category.examples.join(" · "),
   }));
-  const regions: Option[] = (catalog?.regions || REGION_FALLBACK).map(region => ({
+  const regions: RankOption[] = (catalog?.regions || REGION_FALLBACK).map(region => ({
     id: region,
     label: region,
-  }));
-  const timeSlots: Option[] = (catalog?.timeSlots || []).map(slot => ({
-    id: slot.id,
-    label: slot.name,
   }));
   const dietaryOptions = catalog?.dietaryOptions || DIET_FALLBACK;
   const accessibilityOptions = catalog?.accessibilityOptions || ACCESS_FALLBACK;
@@ -214,25 +122,6 @@ export default function PublicHangoutsProfile({
         value={profile.birthDate}
         onChange={value => set("birthDate", value)}
         placeholder="YYYY-MM-DD"
-        styles={styles}
-      />
-      <ProfileInput
-        label="Languages · comma separated"
-        value={profile.languages.join(", ")}
-        onChange={value => set("languages", value.split(",").map(item => item.trim()).filter(Boolean))}
-        styles={styles}
-      />
-      <ProfileInput
-        label="Interests · comma separated"
-        value={profile.interests.join(", ")}
-        onChange={value => set("interests", value.split(",").map(item => item.trim()).filter(Boolean))}
-        styles={styles}
-      />
-      <ProfileInput
-        label="Maximum spend ($)"
-        value={String(profile.maxSpend)}
-        onChange={value => set("maxSpend", Number(value) || 0)}
-        numeric
         styles={styles}
       />
 
@@ -395,39 +284,46 @@ export default function PublicHangoutsProfile({
         ) : null}
       </View>
 
-      <RankedPreferences
-        title="Activity categories"
-        field="categories"
-        options={categories}
-        selected={profile.categories}
-        detail="Wildcard is excluded by default. Include it only if you want wildcard activities considered."
-        colors={colors}
-        styles={styles}
-        onToggle={toggleRank}
-        onMove={moveRank}
-      />
-      <RankedPreferences
-        title="Preferred regions"
-        field="regions"
-        options={regions}
-        selected={profile.regions}
-        detail="Include and rank the Toronto regions that work best for you."
-        colors={colors}
-        styles={styles}
-        onToggle={toggleRank}
-        onMove={moveRank}
-      />
-      <RankedPreferences
-        title="Available time windows"
-        field="timeSlots"
-        options={timeSlots}
-        selected={profile.timeSlots}
-        detail="Choose and rank specific days and time windows. Excluded slots are not considered."
-        colors={colors}
-        styles={styles}
-        onToggle={toggleRank}
-        onMove={moveRank}
-      />
+      <View style={styles.preferenceSection}>
+        <Text style={styles.sectionTitle}>Activity categories</Text>
+        <Text style={styles.muted}>
+          Wildcard is excluded by default. Drag to rank your favorites — top is best.
+        </Text>
+        <DraggableRankList
+          options={categories}
+          selected={profile.categories}
+          onChange={next => set("categories", next)}
+          colors={colors}
+          onDragStateChange={onDragStateChange}
+        />
+      </View>
+
+      <View style={styles.preferenceSection}>
+        <Text style={styles.sectionTitle}>Preferred regions</Text>
+        <Text style={styles.muted}>
+          Drag to rank the Toronto regions that work best for you.
+        </Text>
+        <DraggableRankList
+          options={regions}
+          selected={profile.regions}
+          onChange={next => set("regions", next)}
+          colors={colors}
+          onDragStateChange={onDragStateChange}
+        />
+      </View>
+
+      <View style={styles.preferenceSection}>
+        <Text style={styles.sectionTitle}>Available time windows</Text>
+        <Text style={styles.muted}>
+          First rank the parts of the week that work best, then rank morning, afternoon, and evening for each.
+        </Text>
+        <TimeWindowRanker
+          timeSlots={profile.timeSlots}
+          onChange={next => set("timeSlots", next)}
+          colors={colors}
+          onDragStateChange={onDragStateChange}
+        />
+      </View>
 
       <View style={styles.field}>
         <Text style={styles.label}>Dietary needs</Text>

@@ -17,9 +17,10 @@ const customList = z.array(text).max(20).refine(v => new Set(v).size === v.lengt
 const date = z.string().refine(isDate, "Use a real date in YYYY-MM-DD format");
 export const profileSchema = z.object({
   displayName: text.max(60), birthDate: date, city: z.literal("Toronto"),
-  languages: customList.refine(v => v.length > 0, "Choose at least one language"),
-  interests: customList, socialStyle: z.enum(["quiet", "balanced", "outgoing"]),
-  maxSpend: z.number().finite().min(0).max(1000),
+  languages: customList.optional().default(["English"]).transform(v => (v.length > 0 ? v : ["English"])),
+  interests: customList.optional().default([]),
+  socialStyle: z.enum(["quiet", "balanced", "outgoing"]),
+  maxSpend: z.number().finite().min(0).max(1000).optional().default(1000),
   dietaryNeeds: list(publicCatalog.dietaryOptions),
   accessibilityNeeds: list(publicCatalog.accessibilityOptions),
   categories: list(CATEGORIES.map(c => c.id)).refine(v => v.length > 0, "Rank at least one activity category"),

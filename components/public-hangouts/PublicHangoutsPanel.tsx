@@ -1,5 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Linking, Pressable, ScrollView, Text, View } from "react-native";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  CATEGORIES,
+  DEFAULT_TIME_WINDOW_RANKING,
+  REGIONS,
+  flattenTimeWindowRanking,
+} from "@shared/public-hangouts";
 import type {
   MemberDashboard,
   MemberOffer,
@@ -23,15 +30,15 @@ function emptyProfile(): EditableProfile {
     displayName: "",
     birthDate: "",
     city: "Toronto",
-    languages: [],
+    languages: ["English"],
     interests: [],
     socialStyle: "balanced",
-    maxSpend: 35,
+    maxSpend: 1000,
     dietaryNeeds: [],
     accessibilityNeeds: [],
-    categories: [],
-    regions: [],
-    timeSlots: [],
+    categories: CATEGORIES.filter((category) => category.id !== "wildcard").map((category) => category.id),
+    regions: [...REGIONS],
+    timeSlots: flattenTimeWindowRanking(DEFAULT_TIME_WINDOW_RANKING),
     excludedDates: [],
     emailOptIn: false,
     guidelinesAccepted: false,
@@ -50,12 +57,14 @@ function emptyProfile(): EditableProfile {
 
 export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdmin = false }: Props) {
   const styles = useMemo(() => createPublicHangoutStyles(colors), [colors]);
+  const queryClient = useQueryClient();
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
   const [dashboard, setDashboard] = useState<MemberDashboard | null>(null);
   const [tab, setTab] = useState<Tab>("Offers");
   const [draft, setDraft] = useState<EditableProfile>(emptyProfile());
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, FeedbackDraft>>({});
@@ -108,6 +117,7 @@ export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdm
     try {
       await action();
       await load();
+      void queryClient.invalidateQueries({ queryKey: ["public-hangouts", "me"] });
       setNotice(successMessage);
     } catch (requestError) {
       setError(
@@ -131,10 +141,10 @@ export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdm
     displayName: draft.displayName,
     birthDate: draft.birthDate,
     city: "Toronto",
-    languages: [...draft.languages],
+    languages: draft.languages.length ? [...draft.languages] : ["English"],
     interests: [...draft.interests],
     socialStyle: draft.socialStyle,
-    maxSpend: draft.maxSpend,
+    maxSpend: typeof draft.maxSpend === "number" && draft.maxSpend > 0 ? draft.maxSpend : 1000,
     dietaryNeeds: [...draft.dietaryNeeds],
     accessibilityNeeds: [...draft.accessibilityNeeds],
     categories: [...draft.categories],
@@ -341,7 +351,11 @@ export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdm
   });
 
   return (
-    <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
+    <ScrollView
+      contentContainerStyle={styles.container}
+      keyboardShouldPersistTaps="handled"
+      scrollEnabled={!isDragging}
+    >
       <View style={styles.intro}>
         <Text style={styles.kicker}>PUBLIC HANGOUTS · TORONTO</Text>
         <Text style={styles.title}>Meet around something you enjoy.</Text>
@@ -434,6 +448,7 @@ export default function PublicHangoutsPanel({ colors, previewOnly = false, isAdm
           hasProfile={Boolean(dashboard?.profile)}
           saving={saving}
           onChange={updateProfileField}
+          onDragStateChange={setIsDragging}
           onSave={saveProfile}
           onPause={() => void runAction(
             () => v3Request("PUT", "/profile", profilePayload("paused")),

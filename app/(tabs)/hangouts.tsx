@@ -16,7 +16,7 @@ import { useAuth } from "@/lib/auth-context";
 import { useSequentialHints, HINT_TEXT } from "@/lib/hints-store";
 import { HintTooltip } from "@/components/HintTooltip";
 import PublicHangoutsPanel from "@/components/public-hangouts/PublicHangoutsPanel";
-import { v3Request } from "@/lib/public-hangouts-api";
+import { v3Request, type MemberDashboard } from "@/lib/public-hangouts-api";
 
 type PublicStatus = { enabled: boolean; sandbox: boolean; isAdmin: boolean; previewOnly?: boolean };
 
@@ -105,7 +105,15 @@ export default function HangoutsScreen() {
     retry: false,
     staleTime: 60_000,
   });
+  const { data: publicMe, isFetched: publicMeFetched } = useQuery<MemberDashboard>({
+    queryKey: ["public-hangouts", "me", user?.id],
+    queryFn: () => v3Request<MemberDashboard>("GET", "/me"),
+    enabled: !!publicStatus?.enabled,
+    retry: false,
+    staleTime: 30_000,
+  });
   const showingPublic = !!publicStatus?.enabled && hangoutMode === "public";
+  const showPublicNewDot = Boolean(publicStatus?.enabled && publicMeFetched && !publicMe?.profile);
 
   const { data: hangouts, isLoading } = useQuery<HangoutPlan[]>({
     queryKey: ["/api/hangouts"],
@@ -127,22 +135,41 @@ export default function HangoutsScreen() {
         <Text style={styles.headerTitle}>Hangouts</Text>
         {publicStatus?.enabled && (
           <View style={styles.modeSwitch} accessibilityRole="tablist" accessibilityLabel="Hangouts type">
-            <Pressable accessibilityRole="tab" accessibilityState={{ selected: hangoutMode === "private" }} onPress={() => setHangoutMode("private")} style={[styles.modeOption, hangoutMode === "private" && styles.modeSelected]}>
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: hangoutMode === "private" }}
+              onPress={() => {
+                Haptics.selectionAsync();
+                setHangoutMode("private");
+              }}
+              style={[styles.modeOption, hangoutMode === "private" && styles.modeSelected]}
+            >
               <Text style={[styles.modeText, hangoutMode === "private" && styles.modeTextSelected]}>Private</Text>
             </Pressable>
-            <Pressable accessibilityRole="tab" accessibilityState={{ selected: hangoutMode === "public" }} onPress={() => setHangoutMode("public")} style={[styles.modeOption, hangoutMode === "public" && styles.modeSelected]}>
-              <Text style={[styles.modeText, hangoutMode === "public" && styles.modeTextSelected]}>Public</Text>
+            <Pressable
+              accessibilityRole="tab"
+              accessibilityState={{ selected: hangoutMode === "public" }}
+              accessibilityLabel={showPublicNewDot ? "Public, new — set up your profile" : "Public"}
+              onPress={() => {
+                Haptics.selectionAsync();
+                setHangoutMode("public");
+              }}
+              style={[styles.modeOption, hangoutMode === "public" && styles.modeSelected]}
+            >
+              <View style={styles.modeOptionInner}>
+                <Text style={[styles.modeText, hangoutMode === "public" && styles.modeTextSelected]}>Public</Text>
+                {showPublicNewDot && (
+                  <View
+                    style={[
+                      styles.publicNewDot,
+                      { borderColor: hangoutMode === "public" ? Colors.primary : Colors.surfaceElevated },
+                    ]}
+                  />
+                )}
+              </View>
             </Pressable>
           </View>
         )}
-        {!showingPublic && <Pressable
-          onPress={() => {
-            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            router.push("/create-hangout");
-          }}
-        >
-          <Ionicons name="add-circle-outline" size={26} color={Colors.primary} />
-        </Pressable>}
       </View>
 
       {showingPublic ? (
@@ -152,6 +179,24 @@ export default function HangoutsScreen() {
         contentContainerStyle={[styles.scrollContent, { paddingBottom: 40 + (Platform.OS === "web" ? 34 : 0) }]}
         showsVerticalScrollIndicator={false}
       >
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            router.push("/create-hangout");
+          }}
+          style={({ pressed }) => [styles.createCard, pressed && styles.createCardPressed]}
+        >
+          <View style={styles.createIconBadge}>
+            <Ionicons name="add" size={22} color={Colors.onPrimary} />
+          </View>
+          <View style={styles.createCopy}>
+            <Text style={styles.createTitle}>Create new private Hangout</Text>
+            <Text style={styles.createSubtitle}>Send it to your friends for voting</Text>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={Colors.primary} />
+        </Pressable>
+
         {isLoading ? (
           <View style={styles.loadingContainer}>
             <ActivityIndicator size="large" color={Colors.primary} />
@@ -160,9 +205,7 @@ export default function HangoutsScreen() {
           <EmptyState
             icon="people-outline"
             title="No hangouts yet"
-            subtitle="Create a hangout plan and invite your friends to vote on the best option."
-            actionLabel="Plan a hangout"
-            onAction={() => router.push("/create-hangout")}
+            subtitle="Start a hangout plan above and share the link so your friends can rank the best options."
           />
         ) : (
           <>
@@ -222,19 +265,67 @@ const createStyles = (Colors: ThemeColors) => StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: Colors.surfaceElevated,
-    borderRadius: 10,
-    padding: 3,
+    borderRadius: 12,
+    padding: 4,
     marginLeft: "auto",
-    marginRight: 12,
   },
   modeOption: {
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 15,
+    borderRadius: 9,
+  },
+  modeOptionInner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   modeSelected: { backgroundColor: Colors.primary },
-  modeText: { fontSize: 12, fontFamily: "Nunito_700Bold", color: Colors.textSecondary },
+  modeText: { fontSize: 13.5, fontFamily: "Nunito_700Bold", color: Colors.textSecondary },
   modeTextSelected: { color: Colors.onPrimary },
+  publicNewDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: Colors.danger,
+    borderWidth: 1.5,
+  },
+  createCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    backgroundColor: Colors.primary + "14",
+    borderColor: Colors.primary + "45",
+    borderWidth: 1.5,
+    borderRadius: 16,
+    padding: 14,
+    marginBottom: 18,
+  },
+  createCardPressed: {
+    opacity: 0.82,
+    transform: [{ scale: 0.99 }],
+  },
+  createIconBadge: {
+    width: 38,
+    height: 38,
+    borderRadius: 11,
+    backgroundColor: Colors.primary,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  createCopy: {
+    flex: 1,
+    gap: 2,
+  },
+  createTitle: {
+    fontSize: 15,
+    fontFamily: "Nunito_700Bold",
+    color: Colors.text,
+  },
+  createSubtitle: {
+    fontSize: 12.5,
+    fontFamily: "Nunito_400Regular",
+    color: Colors.textSecondary,
+  },
   scrollContainer: {
     flex: 1,
   },

@@ -1,5 +1,11 @@
 import { randomUUID } from "node:crypto";
-import type { PublicHangoutsState, PublicProfile, Venue } from "../shared/public-hangouts";
+import {
+  flattenTimeWindowRanking,
+  hydrateTimeWindowRanking,
+  type PublicHangoutsState,
+  type PublicProfile,
+  type Venue,
+} from "../shared/public-hangouts";
 import { emptyPublicState, type PublicStore } from "../server/public-hangouts/store";
 import { PublicHangoutsService } from "../server/public-hangouts/service";
 import { generateProposals, proposalFor, computeGenderBalance } from "../server/public-hangouts/matching";
@@ -273,5 +279,50 @@ describe("Bridges V3 MVP2 — Matching, Optional Preferences & 3-Star Feedback",
 
     const backupDash = await f.service.member(backupOffer.userId);
     expect(backupDash.offers[0].waitlistPosition).toBeGreaterThanOrEqual(1);
+  });
+
+  test("3x3 time window ranking flattens in priority order and round-trips cleanly", () => {
+    const ranking = {
+      sectionOrder: ["weekend", "mid_week"] as ("early_week" | "mid_week" | "weekend")[],
+      windowOrderBySection: {
+        weekend: ["evening", "afternoon"] as ("morning" | "afternoon" | "evening")[],
+        mid_week: ["evening"] as ("morning" | "afternoon" | "evening")[],
+        early_week: [] as ("morning" | "afternoon" | "evening")[],
+      },
+    };
+    const slots = flattenTimeWindowRanking(ranking);
+    expect(slots).toEqual([
+      "5-evening", "6-evening", "0-evening",
+      "5-afternoon", "6-afternoon", "0-afternoon",
+      "3-evening", "4-evening",
+    ]);
+    expect(hydrateTimeWindowRanking(slots)).toEqual(ranking);
+  });
+
+  test("simplified profile without languages, interests, or maxSpend saves with safe defaults", async () => {
+    const store = new MemoryStore();
+    const service = new PublicHangoutsService(store, () => baseNow);
+    const uid = randomUUID();
+    const saved = await service.saveProfile(uid, {
+      displayName: "Taylor",
+      birthDate: "1994-03-15",
+      city: "Toronto",
+      socialStyle: "balanced",
+      dietaryNeeds: [],
+      accessibilityNeeds: [],
+      categories: ["games", "outings"],
+      regions: ["Downtown", "Midtown"],
+      timeSlots: flattenTimeWindowRanking({
+        sectionOrder: ["weekend"],
+        windowOrderBySection: { weekend: ["evening"], mid_week: [], early_week: [] },
+      }),
+      excludedDates: [],
+      emailOptIn: true,
+      guidelinesAccepted: true,
+      status: "active",
+    });
+    expect(saved.languages).toEqual(["English"]);
+    expect(saved.interests).toEqual([]);
+    expect(saved.maxSpend).toBe(1000);
   });
 });
